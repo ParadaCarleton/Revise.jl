@@ -1699,8 +1699,8 @@ end
             @test MapExprPC.h() == 42        # same file, different transform, into the root
             # Revise recorded each inclusion's transform
             pkgdata = Revise.pkgdatas[Base.PkgId(MapExprPC)]
-            @test Revise.fileinfo(pkgdata, "src/b_pc.jl").mapexpr === MapExprPC.pcbump40
-            @test Revise.fileinfo(pkgdata, "src/MapExprPC.jl").mapexpr === identity
+            @test Revise.fileinfo(pkgdata, joinpath("src", "b_pc.jl")).mapexpr === MapExprPC.pcbump40
+            @test Revise.fileinfo(pkgdata, joinpath("src", "MapExprPC.jl")).mapexpr === identity
             # A file included twice with different transforms revises under each
             sleep(mtimedelay)
             write(joinpath(dn, "c_pc.jl"), "h() = 3\n")
@@ -1713,7 +1713,7 @@ end
             write(joinpath(dn, "MapExprPC.jl"), top_pc("pcbump50"))
             @yry()
             @test MapExprPC.g() == 52
-            idxs = Revise.fileindices(pkgdata, "src/b_pc.jl")
+            idxs = Revise.fileindices(pkgdata, joinpath("src", "b_pc.jl"))
             @test length(idxs) == 1
             @test pkgdata.fileinfos[only(idxs)].mapexpr === MapExprPC.pcbump50
             # ...and later revisions of the file use the new transform
@@ -1918,7 +1918,7 @@ end
         write(joinpath(dn, "file2.jl"), "f(::Ord1) = 1")
         sleep(mtimedelay)
         write(joinpath(dn, "file1.jl"), "struct Ord1 end")
-        @yry()
+        @yry(files=[joinpath(dn, "file1.jl"), joinpath(dn, "file2.jl")])
         @test Order1.f(Order1.Ord1()) == 1
 
         # A case in which order cannot be determined solely from file order
@@ -1941,7 +1941,7 @@ end
             """)
         sleep(mtimedelay)
         write(joinpath(dn, "file.jl"), "struct Ord2 end")
-        @yry()
+        @yry(files=[joinpath(dn, "Order2.jl"), joinpath(dn, "file.jl")])
         @test isempty(Revise.queue_errors)
         @test Order2.f(Order2.Ord2()) == 1
 
@@ -1967,7 +1967,7 @@ end
             struct Ord2 end
             struct Ord2a end
             """)
-        @yry()
+        @yry(files=[joinpath(dn3, "Order3.jl"), joinpath(dn, "file.jl")])
         @test Order3.g(Order2.Ord2a()) == 1
 
         rm_precompile("Order1")
@@ -2012,7 +2012,7 @@ end
             include("later.jl")
             end
             """)
-        @yry()
+        @yry(files=[joinpath(dn, "types.jl"), joinpath(dn, "IncOrder.jl")])
         @test isempty(Revise.queue_errors)
         @test IncOrder.total(IncOrder.PowerPen(2), 3) == 9
 
@@ -2032,7 +2032,7 @@ end
             include("later.jl")
             end
             """)
-        @yry()
+        @yry(files=[joinpath(dn, "later.jl"), joinpath(dn, "IncOrder.jl")])
         @test isempty(Revise.queue_errors)
         @test IncOrder.total(IncOrder.LogPen(), 1.0) == 0.0
 
@@ -2048,7 +2048,7 @@ end
             penalty(::LogPen, x) = log(x)
             penalty(::AbsPen, x) = abs(x)
             """)
-        @yry()
+        @yry(files=[joinpath(dn, "mid.jl"), joinpath(dn, "later.jl")])
         @test isempty(Revise.queue_errors)
         @test IncOrder.total(IncOrder.AbsPen(), -2) == 2
 
@@ -2289,11 +2289,15 @@ end
         @test !same(Tuple{T,T} where T, Tuple{T,S} where {T,S})
         @test same(Tuple{Vararg{T,N}} where {T,N}, Tuple{Vararg{S,M}} where {S,M})
         @test !same(Tuple{Vararg{Int}}, Tuple{Vararg{Integer}})
+        @test same(Tuple{Type{var"#s1"}} where var"#s1"<:Integer,
+                   Tuple{Type{var"#s2"}} where var"#s2"<:Integer)
+        @test !same(Tuple{Type{Int}}, Tuple{Type{Integer}})
         dn = joinpath(testdir, "UnionAllDocstring", "src")
         mkpath(dn)
         write(joinpath(dn, "UnionAllDocstring.jl"), """
             module UnionAllDocstring
             "f1" f(::AbstractVector{<:Integer}) = 1
+            "g1" g(::Type{<:Integer}) = 1
             end
             """)
         sleep(mtimedelay)
@@ -2301,16 +2305,22 @@ end
         sleep(mtimedelay)
         ds = @doc(UnionAllDocstring.f)
         @test get_docstring(ds) == "f1"
-        for str in ("f2", "f3")
+        ds = @doc(UnionAllDocstring.g)
+        @test get_docstring(ds) == "g1"
+        for i in 2:3
             write(joinpath(dn, "UnionAllDocstring.jl"), """
                 module UnionAllDocstring
-                "$str" f(::AbstractVector{<:Integer}) = 1
+                "f$i" f(::AbstractVector{<:Integer}) = 1
+                "g$i" g(::Type{<:Integer}) = 1
                 end
                 """)
             @yry()
             ds = @doc(UnionAllDocstring.f)
-            @test get_docstring(ds) == str
+            @test get_docstring(ds) == "f$i"
             @test length(Base.Docs.meta(UnionAllDocstring)[Base.Docs.Binding(UnionAllDocstring, :f)].docs) == 1
+            ds = @doc(UnionAllDocstring.g)
+            @test get_docstring(ds) == "g$i"
+            @test length(Base.Docs.meta(UnionAllDocstring)[Base.Docs.Binding(UnionAllDocstring, :g)].docs) == 1
         end
 
         rm_precompile("UnionAllDocstring")
@@ -2865,7 +2875,7 @@ end
         io = IOBuffer()
         if isdefined(Base, :methodloc_callback)
             print(io, methods(triggered))
-            @test occursin(filename * ":1", String(take!(io)))
+            @test occursin(basename(filename * ":1"), String(take!(io)))
         end
         write(filename, """
             # A comment to change the line numbers
@@ -4432,6 +4442,84 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("derived globals")
+        @testset "derived globals" begin
+            # A global assignment whose text is unchanged but which reads a redefined struct
+            # or constant is evaluated again, in order and once.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "DerivedGlobals", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "DerivedGlobals.jl")
+                src = """
+                    module DerivedGlobals
+                    module Inner
+                    const X = 1
+                    end
+                    struct Design
+                        a::Float64
+                        b::Float64
+                    end
+                    const DIMS = length(fieldnames(Design))
+                    dims() = DIMS
+                    const BASE = 3
+                    const DERIVED = 2 * BASE
+                    "Documented, two steps from BASE."
+                    const CHAINED = DERIVED + 1
+                    chained() = CHAINED
+                    const QUALIFIED = Inner.X + 10
+                    const EVALS = Ref(0)
+                    const COUNTED = (EVALS[] += 1; BASE)
+                    const LOG = Int[]
+                    push!(LOG, BASE)
+                    include("across.jl")
+                    end
+                    """
+                write(fn, src)
+                # A file that no revision parses before BASE changes.
+                write(joinpath(dn, "across.jl"), "const ACROSS = BASE + 100\n")
+                sleep(mtimedelay)
+                @eval using DerivedGlobals
+                sleep(mtimedelay)
+                @test DerivedGlobals.DIMS == 2 && DerivedGlobals.CHAINED == 7 && DerivedGlobals.EVALS[] == 1
+                # A constant edit reaches CHAINED through DERIVED, and ACROSS in a file no revision
+                # parsed yet; no other statement runs again.
+                src = replace(src, "const BASE = 3" => "const BASE = 4")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedGlobals.DERIVED == 8 && DerivedGlobals.CHAINED == 9 && DerivedGlobals.chained() == 9
+                @test DerivedGlobals.COUNTED == 4 && DerivedGlobals.EVALS[] == 2
+                @test DerivedGlobals.LOG == [3] && DerivedGlobals.DIMS == 2 && DerivedGlobals.ACROSS == 104
+                @test occursin("two steps from BASE", string(@doc DerivedGlobals.CHAINED))
+                # A struct edit: DIMS reads `Design`.
+                src = replace(src, "    b::Float64\n" => "    b::Float64\n    c::Float64\n")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test fieldcount(DerivedGlobals.Design) == 3
+                @test DerivedGlobals.DIMS == 3 && DerivedGlobals.dims() == 3
+                @test DerivedGlobals.CHAINED == 9 && DerivedGlobals.EVALS[] == 2
+                # An edit of a constant and of an assignment that reads it evaluates that assignment once.
+                src = replace(src, "const BASE = 4" => "const BASE = 5")
+                src = replace(src, "(EVALS[] += 1; BASE)" => "(EVALS[] += 1; BASE + 0)")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedGlobals.COUNTED == 5 && DerivedGlobals.EVALS[] == 3 && DerivedGlobals.ACROSS == 105
+                # A qualified read of a constant in another module.
+                src = replace(src, "const X = 1" => "const X = 2")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedGlobals.QUALIFIED == 12 && DerivedGlobals.EVALS[] == 3
+            finally
+                rm_precompile("DerivedGlobals")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("type scan world-age (issue #993)")
         @testset "type scan world-age (issue #993)" begin
             # Enumerating the type tree for a struct revision must read bindings
@@ -4803,6 +4891,58 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (more specific sibling)")
+        @testset "struct revision (more specific sibling)" begin
+            # `price(::Work, ::Rule)` intersects the more specific `price(::Work, ::Plurality)`,
+            # which also names `Work`. The re-evaluation must delete the generic method itself,
+            # not its sibling, or the generic method keeps serving the old `Work`.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "StructSibling", "src")
+                mkpath(dn)
+                pkg_code_v1 = """
+                    module StructSibling
+                    abstract type Rule end
+                    struct Plurality <: Rule end
+                    struct Runoff <: Rule end
+                    struct Work; a::Int; end
+                    price(work::Work, ::Plurality) = work.a
+                    price(::Work, ::Rule) = 0
+                    end
+                    """
+                write(joinpath(dn, "StructSibling.jl"), pkg_code_v1)
+                sleep(mtimedelay)
+                @eval using StructSibling
+                sleep(mtimedelay)
+                w1 = StructSibling.Work(1)
+                @test StructSibling.price(w1, StructSibling.Runoff()) == 0
+
+                # Revision 2: only the struct changes
+                pkg_code_v2 = replace(pkg_code_v1, "struct Work; a::Int; end" => "struct Work; a::Int; b::Int; end")
+                write(joinpath(dn, "StructSibling.jl"), pkg_code_v2)
+                @yry()
+                w2 = @invokelatest StructSibling.Work(1, 2)
+                @test @invokelatest(StructSibling.price(w2, StructSibling.Plurality())) == 1
+                @test @invokelatest(StructSibling.price(w2, StructSibling.Runoff())) == 0
+                @test_throws MethodError @invokelatest(StructSibling.price(w1, StructSibling.Runoff()))
+                @test length(methods(StructSibling.price)) == 2
+
+                # Revision 3: the struct and the specific method's body change together
+                pkg_code_v3 = replace(pkg_code_v1, "= work.a" => "= 2work.a")
+                write(joinpath(dn, "StructSibling.jl"), pkg_code_v3)
+                @yry()
+                w3 = @invokelatest StructSibling.Work(1)
+                @test @invokelatest(StructSibling.price(w3, StructSibling.Plurality())) == 2
+                @test @invokelatest(StructSibling.price(w3, StructSibling.Runoff())) == 0
+                @test_throws MethodError @invokelatest(StructSibling.price(w2, StructSibling.Runoff()))
+                @test length(methods(StructSibling.price)) == 2
+            finally
+                rm_precompile("StructSibling")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (issue #1022)")
         @testset "struct revision (issue #1022)" begin
             # Editing only the default value of a `@kwdef` struct (or any other change
@@ -5163,7 +5303,10 @@ end
             testdir = newtestdir()
             dn = joinpath(testdir, "CacheHandle", "src")
             mkpath(dn)
-            write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 1\nend\n")
+            # The `precompile` gives the package image native code. Julia 1.14 installs an
+            # image without native code under a new name when it cannot replace the old one,
+            # which would pass here without showing whether a typical package can be rebuilt.
+            write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 1\nprecompile(chfun, ())\nend\n")
             id = Base.identify_package("CacheHandle")
             ret = Base.compilecache(id)
             cachefile = ret isa Tuple ? ret[1] : ret
@@ -5175,7 +5318,7 @@ end
                              Base.read_dependency_src(io, cachefile, srcname))
                 before = readsrc()
                 sleep(mtimedelay)
-                write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 2\nend\n")
+                write(joinpath(dn, "CacheHandle.jl"), "module CacheHandle\nchfun() = 2\nprecompile(chfun, ())\nend\n")
                 sleep(mtimedelay)
                 rebuilt = try
                     Base.compilecache(id)          # the replacing rename, with our handle open
@@ -5823,6 +5966,11 @@ end
         @test !hasfield(typeof(remotecall_fetch(ReviseDistributedBound.make, newproc, 1.0f0).progress), :b)
         old_finalise = ReviseDistributedBound.Finalise
         Distributed.remotecall_eval(Main, newproc, :(global old_finalise = ReviseDistributedBound.Finalise))
+        # Revising while the worker is blocked must not wait for the worker; the worker
+        # applies the revision once it is free.
+        busy = 15.0
+        t0 = time()
+        remotecall(Libc.systemsleep, newproc, busy)
         write(joinpath(dn, modname*".jl"), """
             module ReviseDistributedBound
             struct Progress{T}
@@ -5837,6 +5985,7 @@ end
             end
             """)
         @yry()
+        @test time() - t0 < busy
         @test ReviseDistributedBound.make(1.0f0).progress.b == 1.0f0
         @test remotecall_fetch(ReviseDistributedBound.make, newproc, 1.0f0).progress.b == 1.0f0
         @test isempty(methods(old_finalise))
@@ -8136,6 +8285,67 @@ do_test("revise(mod) on a tracked submodule of Main") && @testset "revise(mod) o
     write(srcfile, "f_revise_mod() = 2")
     Revise.revise(mod)
     @test Base.invokelatest(mod.f_revise_mod) == 2
+end
+
+# Skipped under polling: on Julia 1.12 and 1.13, interrupting a task blocked in `poll_file` segfaults.
+do_test("Interrupted watchers") && !Revise.polling_files[] && @testset "Interrupted watchers" begin
+    # issue #1164: an `InterruptException` delivered to a watcher task must not end the watch
+    interrupt(t) = (sleep(mtimedelay); schedule(t, InterruptException(); error=true); sleep(mtimedelay))
+    dir = mktempdir()
+    file = joinpath(dir, "a.jl")
+    write(file, "f() = 1\n")
+    @lock Revise.revise_lock Revise.watched_files[dir] = Revise.WatchList()
+    t = schedule(Task(Revise.TaskThunk(Revise.revise_dir_queued, (dir,))))
+    interrupt(t)
+    @test !istaskdone(t)
+    @test @lock Revise.revise_lock haskey(Revise.watched_files, dir)
+    # The watcher still responds to events: it exits once the directory is unregistered
+    @lock Revise.revise_lock delete!(Revise.watched_files, dir)
+    write(file, "f() = 2\n")
+    @test timedwait(() -> istaskdone(t), 10) === :ok
+    @test !istaskfailed(t)
+
+    pkgdata = Revise.PkgData(Base.PkgId(nothing, "Interrupted1164"), dir)
+    @lock Revise.revise_lock begin
+        wl = Revise.watched_files[dir] = Revise.WatchList()
+        push!(wl, "a.jl" => pkgdata)
+    end
+    t = schedule(Task(Revise.TaskThunk(Revise.revise_file_queued, (pkgdata, file))))
+    interrupt(t)
+    @test !istaskdone(t)
+    @test @lock Revise.revise_lock haskey(Revise.watched_files[dir].trackedfiles, "a.jl")
+    @test @lock Revise.revise_lock !any(((pd, _),) -> pd === pkgdata, Revise.revision_queue)
+    # `pkgdata` does not list the file, so the watcher exits at the next change
+    write(file, "f() = 3\n")
+    @test timedwait(() -> istaskdone(t), 10) === :ok
+    @test !istaskfailed(t)
+    @lock Revise.revise_lock delete!(Revise.watched_files, dir)
+
+    mfile = joinpath(dir, "Manifest.toml")
+    write(mfile, "")
+    t = schedule(Task(Revise.TaskThunk(Revise.watch_manifest, (mfile,))))
+    interrupt(t)
+    @test !istaskdone(t)
+    # Other exceptions end the watch
+    schedule(t, ErrorException("stop watching"); error=true)
+    @test timedwait(() -> istaskdone(t), 10) === :ok
+    @test istaskfailed(t) && t.result == ErrorException("stop watching")
+end
+
+do_test("Polled directory") && @testset "Polled directory" begin
+    dir = mktempdir()
+    polling = Revise.polling_files[]
+    Revise.polling_files[] = true
+    try
+        t = @async Revise.wait_changed_dir(dir)
+        sleep(mtimedelay)
+        write(joinpath(dir, "a.jl"), "f() = 1\n")
+        # A poll does not identify which entries changed
+        @test timedwait(() -> istaskdone(t), 30) === :ok
+        @test fetch(t) === nothing
+    finally
+        Revise.polling_files[] = polling
+    end
 end
 
 do_test("misc - coverage") && !isinteractive() && @testset "misc - coverage" begin
