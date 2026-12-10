@@ -139,6 +139,7 @@ This part of the package is not as well documented.
 Revise.gensym_base
 Revise.minimal_evaluation!
 Revise.methods_by_execution!
+Revise.record_module!
 Revise.ExInfo
 ```
 
