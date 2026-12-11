@@ -98,17 +98,23 @@ function replay_on_workers(mod::Module, expr::Expr)
     return nothing
 end
 
-# Each worker's world age before this revision changes anything there. It is `fetch`ed
-# only if bindings get redefined (see `delete_method_on_workers`).
-function worker_world_ages()
-    return [(p, @invokelatest(remotecall_impl(Base.get_world_counter, p)))
-            for p in master_workers() if !isempty(revision_queue)]
+# Have each worker store its world age, before this revision changes anything there, in
+# its `pre_revision_world` (see `init_worker`). The master does not wait for a reply, so a
+# busy worker does not stall the revision. Returns the workers that were asked.
+function record_worker_worlds()
+    isempty(revision_queue) && return []
+    ps = master_workers()
+    for p in ps
+        apply_worker_action(p, Main, :(pre_revision_world = Base.get_world_counter()))
+    end
+    return ps
 end
 
-# Delete `m` on every worker. A worker has already redefined the types in `m.sig`, so it
-# deserializes the signature in its pre-revision world `ages` (see `worker_world_ages`),
-# where those names still resolve to the old types.
-function delete_method_on_workers(m::Method, ages::AbstractVector)
+# Delete `m` on each of `ps`. A worker has already redefined the types in `m.sig`, so it
+# deserializes the signature in its `pre_revision_world` (see `record_worker_worlds`),
+# where those names still resolve to the old types. This relies on each worker running
+# the master's messages in the order they were sent.
+function delete_method_on_workers(m::Method, ps::AbstractVector)
     mt = if isdefined(m, :external_mt)
         m.external_mt::MethodTable
     else
@@ -118,11 +124,8 @@ function delete_method_on_workers(m::Method, ages::AbstractVector)
     io = IOBuffer()
     serialize(io, m.sig)
     sigbytes = take!(io)
-    for (p, age) in ages
-        try
-            apply_worker_action(p, Main, :(delete_method_by_sig($mt, $sigbytes, $(@invokelatest(fetch(age))::UInt))))
-        catch  # e.g. the worker has exited
-        end
+    for p in ps
+        apply_worker_action(p, Main, :(delete_method_by_sig($mt, $sigbytes)))
     end
     return nothing
 end
@@ -1566,8 +1569,8 @@ function revise_file_queued(pkgdata::PkgData, filename)
                     wait_changed(file)  # will block here until the file changes
                 end
             catch e
-                # issue #459
-                (isa(e, InterruptException) && throwto_repl(e)) || throw(e)
+                absorb_interrupt(e) || throw(e)
+                continue   # the file did not change
             end
             # Save the ctime observed after this change so it is not queued again.
             record_ctime!()
@@ -1802,7 +1805,7 @@ struct ReevalInfo
     ) = new(reeval, mod, exs_infos, rex, pkgdata, file)
 end
 
-function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reeval_list::IdSet{Union{Method,Type}}, world::UInt, worker_ages::AbstractVector)
+function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reeval_list::IdSet{Union{Method,Type}}, world::UInt, worker_ps::AbstractVector)
     reeval_infos = ReevalInfo[]
     # Names of the types in `reeval_list`, all of which are bound at `world`. A `TypeInfo`
     # outside this set cannot match; skipping it avoids reading, at `world`, a binding
@@ -1830,8 +1833,11 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
                             ret = Base._methods_by_ftype(sig, mt, -1, world)
                             isempty(ret) && continue
                             for match in ret
-                                if match.method in reeval_list
-                                    push!(reeval_infos, ReevalInfo(match.method, mod, exs_infos, rex, pkgdata, file))
+                                # `ret` also holds the more specific methods that intersect `sig`; only the
+                                # method `rex` defines has a signature type-equal to `sig`.
+                                method = match.method
+                                if method in reeval_list && sig <: method.sig && method.sig <: sig
+                                    push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
                                     break
                                 end
                             end
@@ -1882,7 +1888,7 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
             @debug "ReevalDeleteMethod" _group="Action" time=time() deltainfo=(reeval.sig, MethodSummary(reeval))
             # ensure that "old data" doesn't get run with "old methods"
             try
-                delete_method_on_workers(reeval, worker_ages)
+                delete_method_on_workers(reeval, worker_ps)
                 Base.delete_method(reeval)
             catch err
                 handle_caught(err, catch_backtrace(), "ReevalDeleteMethodFailed"; deltainfo=(reeval.sig, MethodSummary(reeval)))
@@ -1914,6 +1920,154 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
     end
     isempty(failures) || throw_deferred(first(failures)...)
     return revision_errors
+end
+
+# The expressions of `parsed` that the revision evaluates: those absent from the old source.
+function fresh_expressions(parsed::Vector{Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
+    fresh = Set{Tuple{Module,RelocatableExpr}}()
+    for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+        mod_exs_infos_new isa ModuleExprsInfos || continue
+        for (mod, exs_infos) in mod_exs_infos_new
+            exs_infos_old = get(mod_exs_infos_old, mod, empty_exs_infos)
+            for rex in keys(exs_infos)
+                haskey(exs_infos_old, rex) || push!(fresh, (mod, rex))
+            end
+        end
+    end
+    return fresh
+end
+
+# Re-evaluation of global assignments whose source reads a global that a revision
+# changed, such as `const N = length(fieldnames(T))` after `T` gains a field, or
+# `const M = 2N` after `N` changes. The text of such an assignment is unchanged, so the
+# expression diff alone leaves its value stale. Requires `Base.delete_binding` (Julia
+# 1.12+) for `add_assigned_names!`, and binding partitions to redefine constants.
+@static if isdefined(Base, :delete_binding)
+    struct UnboundGlobal end   # the value of a global path unbound in some world
+
+    # A tracked top-level assignment and the global paths (`[:N]`, `[:Mod, :N]`) its source reads.
+    struct GlobalAssignment
+        mod::Module
+        exs_infos::ExprsInfos
+        rex::RelocatableExpr
+        pkgdata::PkgData
+        file::String
+        reads::Vector{Vector{Symbol}}
+    end
+
+    # The global paths that `ex` reads, or `nothing` when `ex` is no top-level assignment.
+    # Reads of the assigned names themselves are dropped.
+    function assignment_reads(ex::Expr)
+        uex = unwrap(ex)
+        isa(uex, Expr) && uex.head in (:const, :global, :(=)) || return nothing
+        assigned = add_assigned_names!(Set{Symbol}(), uex)
+        isempty(assigned) && return nothing
+        reads = add_global_reads!(Set{Vector{Symbol}}(), uex)
+        return [path for path in reads if !(length(path) == 1 && path[1] in assigned)]
+    end
+
+    # Add each symbol and dotted path (`A.B.c`) in `ex` outside quoted code. Local names
+    # count too: a local never names a changed global, unless it shadows one.
+    function add_global_reads!(reads::Set{Vector{Symbol}}, @nospecialize(ex))
+        path = global_path(ex)
+        if path !== nothing
+            push!(reads, path)
+        elseif isa(ex, Expr) && ex.head !== :quote
+            for a in ex.args
+                add_global_reads!(reads, a)
+            end
+        end
+        return reads
+    end
+
+    # `[:A, :B, :c]` for `A.B.c` or `[:c]` for `c`; `nothing` for anything else.
+    function global_path(@nospecialize(ex))
+        isa(ex, Symbol) && return [ex]
+        isexpr(ex, :., 2) || return nothing
+        a, b = (ex::Expr).args
+        isa(b, QuoteNode) && isa(b.value, Symbol) || return nothing
+        prefix = global_path(a)
+        return prefix === nothing ? nothing : push!(prefix, b.value::Symbol)
+    end
+
+    # The value of the global `path` in `mod` at `world`, or `UnboundGlobal()`.
+    function global_path_value(world::UInt, mod::Module, path::Vector{Symbol})
+        value = mod
+        for name in path
+            isa(value, Module) && Base.invoke_in_world(world, isdefinedglobal, value, name) || return UnboundGlobal()
+            value = Base.invoke_in_world(world, getglobal, value, name)
+        end
+        return value
+    end
+
+    # The tracked top-level assignments of modules whose mode evaluates assignments, in load
+    # order: packages as Julia loaded them, then files and expressions in source order.
+    function global_assignments()
+        order = Dict{Module,Int}(mod => i for (i, mod) in enumerate(Base.loaded_modules_array()))
+        rank(pkgdata::PkgData) = get(order, get(Base.loaded_modules, PkgId(pkgdata), nothing), typemax(Int))
+        assignments = GlobalAssignment[]
+        for pkgdata in sort!(collect(values(pkgdatas)); by=rank)
+            defaultmode = default_revise_mode(pkgdata)
+            for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+                for (mod, exs_infos) in fileinfo.mod_exs_infos
+                    revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
+                    for rex in keys(exs_infos)
+                        reads = assignment_reads(rex.ex)
+                        reads === nothing || isempty(reads) ||
+                            push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads))
+                    end
+                end
+            end
+        end
+        return assignments
+    end
+
+    # Evaluate again, in load order and once each, the tracked assignments whose reads
+    # changed since they last ran: since `world`, before the revision, or for an expression
+    # the revision evaluated (`parsed` holds it), since `evaluated_world`. Each check
+    # follows the evaluations before it, so `const M = 2N` sees the new `N`.
+    function reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}},
+            parsed::Vector{Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::IdSet{Type},
+            world::UInt, evaluated_world::UInt)
+        fresh = fresh_expressions(parsed)
+        # Only a redefined type or a new assignment changes a global that other source reads.
+        isempty(handled_types) && !any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh) &&
+            return revision_errors
+        # A file Revise never parsed can hold such a read; parse those of the revised packages
+        # whose source lies in a cache file. `@require` blocks have no cached source (#678).
+        for pkgdata in unique(first.(parsed))
+            for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+                is_requires_file(file) || isempty(fi.cachefile) || !is_not_populated(fi) || try_parse_from_cache!(pkgdata, file)
+            end
+        end
+        failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
+        for (; mod, exs_infos, rex, pkgdata, file, reads) in global_assignments()
+            seen = (mod, rex) in fresh ? evaluated_world : world
+            latest = Base.get_world_counter()
+            any(path -> global_path_value(seen, mod, path) !== global_path_value(latest, mod, path), reads) || continue
+            with_logger(_debug_logger) do
+                @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
+                try
+                    newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
+                    exs_infos[rex] = newexinfos
+                    replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                catch err
+                    # A later revision sees the deleted expression as new and evaluates it again.
+                    delete!(exs_infos, rex)
+                    bt = catch_backtrace()
+                    log_caught(err, bt, "ReevalAssignmentFailed"; deltainfo=(mod, rex))
+                    push!(revision_errors, (pkgdata, file))
+                    queue_errors[(pkgdata, file)] = (err, bt)
+                    push!(failures, (err, bt))
+                end
+            end
+        end
+        isempty(failures) || throw_deferred(first(failures)...)
+        return revision_errors
+    end
+else
+    reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}}, _parsed, ::IdSet{Type}, ::UInt, ::UInt) =
+        revision_errors
 end
 
 # Extract the singleton function instance from a method signature `Tuple{typeof(f), ...}`.
@@ -2450,7 +2604,7 @@ function _revise(; throw::Bool=false)
         reeval_list = IdSet{Union{Method,Type}}()
         handled_types = IdSet{Type}()
         world = Base.get_world_counter()
-        worker_ages = worker_world_ages()
+        worker_ps = record_worker_worlds()
 
         # Do all the deletion first. This ensures that a method that moved from one file to another
         # won't get redefined first and deleted second.
@@ -2588,6 +2742,7 @@ function _revise(; throw::Bool=false)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
         evaluate_worklist!(pass)
+        evaluated_world = Base.get_world_counter()
         interrupt |= pass.interrupt
 
         # Evaluation above relies on stable `pkgdata.fileinfos` indices.
@@ -2617,7 +2772,10 @@ function _revise(; throw::Bool=false)
             end
         end
         # `reeval_list` also includes surviving duplicate definitions (issue #1105).
-        isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, world, worker_ages)
+        isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, world, worker_ps)
+        # Assignments whose unchanged source reads a struct or constant redefined above.
+        __bpart__[] && !isempty(finished) &&
+            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world)
 
         # Error handling
         if interrupt
@@ -3253,7 +3411,6 @@ is what keeps closures serialized across workers (such as `@distributed` bodies)
 in sync after a revision, including for workers added later (issue #637).
 """
 function init_worker(p::AbstractWorker)
-    @invokelatest remotecall_impl(Core.eval, p, Main, :(import Serialization))  # `import` is only allowed at top level
     @invokelatest remotecall_impl(Core.eval, p, Main, quote
         function whichtt(mt::Union{Nothing, Core.MethodTable}, @nospecialize sig)
             ret = Base._methods_by_ftype(sig, mt, -1, Base.get_world_counter())
@@ -3267,8 +3424,13 @@ function init_worker(p::AbstractWorker)
             m = whichtt(mt, sig)
             isa(m, Method) && Base.delete_method(m)
         end
-        function delete_method_by_sig(mt::Union{Nothing, Core.MethodTable}, sigbytes::AbstractVector{UInt8}, world::Integer)
-            sig = Base.invoke_in_world(UInt(world), Serialization.deserialize, IOBuffer(sigbytes))
+        # Set by the master at the start of each revision (see `record_worker_worlds`)
+        global pre_revision_world::UInt = Base.get_world_counter()
+        function delete_method_by_sig(mt::Union{Nothing, Core.MethodTable}, sigbytes::AbstractVector{UInt8})
+            # Look up the loaded module by `PkgId`: `import Serialization` would require
+            # it to be resolvable from the worker's load path.
+            Serialization = Base.root_module(Base.PkgId(Base.UUID("9e88b42a-f829-5b0c-bbe9-9e923198166b"), "Serialization"))
+            sig = Base.invoke_in_world(pre_revision_world, Serialization.deserialize, IOBuffer(sigbytes))
             delete_method_by_sig(mt, sig)
         end
     end)
