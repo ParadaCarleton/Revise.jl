@@ -4555,6 +4555,12 @@ end
             @test Late993.LateConcrete in allt
             @test Late993.LateUser in allt
             @test Late993.Inner.LateNested in allt
+            # An older calling world, as inside Revise's frozen dispatch, finds the same types.
+            old_world = Base.get_world_counter()
+            @eval module AfterOldWorld
+                struct Newer end
+            end
+            @test AfterOldWorld.Newer in Base.invoke_in_world(old_world, Revise.all_named_types, Base.get_world_counter())
             # No world-age warning emitted by the scan
             @test !occursin("definition world", errstr)
             @test !occursin("Detected access", errstr)
@@ -4578,6 +4584,49 @@ end
                                for dt in (Base.unwrap_unionall(t),)
                                if dt isa DataType && dt !== Any && !startswith(string(dt.name.name), "#"))
             @test realnames(ref) ⊆ realnames(flat)
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("struct revision (macro-generated module)")
+        @testset "struct revision (macro-generated module)" begin
+            testdir = newtestdir()
+            try
+                directory = joinpath(testdir, "GeneratedHolder", "src")
+                mkpath(directory)
+                file = joinpath(directory, "GeneratedHolder.jl")
+                source(fields) = """
+                    module GeneratedHolder
+                        macro holder(name, held)
+                            body = Expr(:block, :(import ..\$held), :(struct Holds; inner::\$held; end), :(struct Also; inner::\$held; end))
+                            return esc(Expr(:toplevel, Expr(:module, true, name, body)))
+                        end
+                        struct Inner; $fields end
+                        @holder Outer Inner
+                        build(arguments...) = Outer.Holds(Inner(arguments...))
+                        describe(::Outer.Holds) = "holds"
+                        build_also(arguments...) = Outer.Also(Inner(arguments...))
+                        describe(::Outer.Also) = "also"
+                    end
+                """
+                write(file, source("a::Int"))
+                sleep(mtimedelay)
+                @eval using GeneratedHolder
+                sleep(mtimedelay)
+                describe_built(arguments...) = invokelatest(() -> GeneratedHolder.describe.((GeneratedHolder.build(arguments...), GeneratedHolder.build_also(arguments...))))
+                @test describe_built(1) == ("holds", "also")
+                # Two edits: the second one must find the types that the first one created.
+                for (fields, arguments) in (("a::Int; b::Int", (1, 2)), ("a::Int; b::Int; c::Int", (1, 2, 3)))
+                    write(file, source(fields))
+                    @yry()
+                    @test describe_built(arguments...) == ("holds", "also")
+                end
+                rm_precompile("GeneratedHolder")
+            finally
+                rm(testdir; recursive=true, force=true)
+                # Process the deletion here, so its warning does not reach the next testset.
+                sleep(mtimedelay)
+                @yry()
+            end
         end
     end
 

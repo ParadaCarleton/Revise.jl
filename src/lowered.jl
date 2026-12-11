@@ -297,6 +297,22 @@ function methods_by_execution(mod::Module, ex::Expr; kwargs...)
 end
 
 """
+Evaluate a `module` expression that a macro expanded to (Moshi `@data`) and record what its body defines,
+so a change to a type that the body names re-evaluates the macro call.
+"""
+function record_module!(interp::Interpreter, exinfo::ExInfo, mod::Module, ex::Expr, code; mode::Symbol)
+    value = mode === :sigs ? nothing : Core.eval(mod, code)
+    name, body = ex.args[end - 1]::Symbol, ex.args[end]::Expr
+    if Base.invokelatest(isdefinedglobal, mod, name)
+        inner = Base.invokelatest(getglobal, mod, name)::Module
+        for statement in body.args
+            statement isa Expr && methods_by_execution!(interp, exinfo, inner, statement; mode=:sigs, disablebp=false, eval_namespace=false)
+        end
+    end
+    return Pair{Any,Union{Nothing,Expr}}(value, nothing)
+end
+
+"""
     methods_by_execution!(
         [interp::Interpreter=JuliaInterpreter.Compiled(),] exinfo::ExInfo, mod::Module, ex::Expr;
         mode::Symbol = :eval, disablebp::Bool = true, skip_include::Bool = mode!==:eval,
@@ -358,6 +374,7 @@ function methods_by_execution!(
     if lwr.head === :error || lwr.head === :incomplete
         throw(LoweringException(lwr))
     end
+    lwr.head === :module && return record_module!(interp, exinfo, mod, lwr, lwr; mode)
     if lwr.head !== :thunk
         # A namespace statement can survive lowering unwrapped (e.g. a bare `export foo`).
         if mode === :sigs && !(eval_namespace && is_namespace_head(lwr.head))
@@ -752,7 +769,11 @@ function _methods_by_execution!(
                         end
                     elseif is_toplevel_syntax(evalex)
                         for st in Base.children(evalex)
-                            value, _ = methods_by_execution!(interp, exinfo, evalmod, st; mode, skip_include, eval_namespace, disablebp=false)
+                            # A module is evaluated from its syntax, which keeps macro hygiene, and recorded from its `Expr`.
+                            # Only modules convert: on Julia 1.15 some macro output (`@enum`) has no `Expr` form.
+                            value, _ = Base.head(st) === :module ?
+                                record_module!(interp, exinfo, evalmod, Base.syntax_to_expr(st), st; mode) :
+                                methods_by_execution!(interp, exinfo, evalmod, st; mode, skip_include, eval_namespace, disablebp=false)
                         end
                     else
                         # e.g. `eval(sym)`: nothing to split, and it cannot define methods
