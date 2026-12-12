@@ -1051,6 +1051,18 @@ function handle_method_deletion!(siginfo::SigInfo, rex::RelocatableExpr,
         if isa(locdefs, Vector{Tuple{LineNumberNode,Expr}})
             if length(locdefs) > 1
                 # Re-evaluate the surviving definition if the removed duplicate was live.
+                source_expression = unwrap(rex.ex)
+                if source_expression isa Expr
+                    source_definition = RelocatableExpr(source_expression)
+                    matching_definitions = findall(locdefs) do (_, tracked_expression)
+                        isequal(RelocatableExpr(tracked_expression), source_definition)
+                    end
+                    if length(matching_definitions) == 1
+                        deleteat!(locdefs, only(matching_definitions))
+                        push!(reeval_list, m)
+                        return nothing
+                    end
+                end
                 line = firstline(rex)
                 ld = map(pr->linediff(line, pr[1]), locdefs)
                 idx = argmin(ld)
