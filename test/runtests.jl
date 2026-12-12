@@ -4486,14 +4486,14 @@ end
 
     if Revise.__bpart__[] && do_test("derived methods, wrapped and duplicated")
         @testset "derived methods, wrapped and duplicated" begin
-            # A method written under a macro such as `@inline` follows its alias too, and a definition
-            # the redefined method had replaced comes back.
-            testdir = newtestdir()
+            # Update a wrapped method through its type alias.
+            # Restore the definition previously shadowed by the revised signature.
+            test_directory = newtestdir()
             try
-                dn = joinpath(testdir, "DerivedWrapped", "src")
-                mkpath(dn)
-                fn = joinpath(dn, "DerivedWrapped.jl")
-                src = """
+                package_directory = joinpath(test_directory, "DerivedWrapped", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "DerivedWrapped.jl")
+                source_code = """
                     __precompile__(false)
                     module DerivedWrapped
                     const Shape = @NamedTuple{a::Int, b::Int}
@@ -4509,17 +4509,18 @@ end
                     @observe_definition placeholder(::Alias) = nothing
                     end
                     """
-                write(fn, src)
+                write(source_file, source_code)
                 sleep(mtimedelay)
                 @eval using DerivedWrapped
                 sleep(mtimedelay)
                 @test DerivedWrapped.dimensions(DerivedWrapped.make()) == 2
                 @test DerivedWrapped.pick(1) == :alias
                 @test DerivedWrapped.OBSERVATIONS[] == 1
-                src = replace(src, "@NamedTuple{a::Int, b::Int}" => "@NamedTuple{a::Int, c::Int, d::Int}",
-                              "(a = 2, b = 3)" => "(a = 2, c = 3, d = 4)",
-                              "const Alias = Int" => "const Alias = String")
-                write(fn, src)
+                revised_source = replace(source_code,
+                    "@NamedTuple{a::Int, b::Int}" => "@NamedTuple{a::Int, c::Int, d::Int}",
+                    "(a = 2, b = 3)" => "(a = 2, c = 3, d = 4)",
+                    "const Alias = Int" => "const Alias = String")
+                write(source_file, revised_source)
                 @yry()
                 @test isempty(Revise.queue_errors)
                 @test DerivedWrapped.dimensions(DerivedWrapped.make()) == 3
