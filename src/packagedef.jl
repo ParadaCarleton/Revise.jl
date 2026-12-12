@@ -1971,6 +1971,10 @@ end
     # when `ex` defines no method. The body is left out: a call reads the latest world anyway.
     function method_reads(ex::Expr)
         uex = unwrap(ex)
+        # `@inline f(x::T) = …` and other macro calls wrap the definition as their last argument.
+        while isa(uex, Expr) && uex.head === :macrocall && length(uex.args) >= 3
+            uex = unwrap(uex.args[end])
+        end
         isa(uex, Expr) && uex.head in (:function, :(=)) && !isempty(uex.args) || return nothing
         is_method_signature(uex.args[1]) || return nothing
         return collect(add_global_reads!(Set{Vector{Symbol}}(), uex.args[1]))
@@ -2046,8 +2050,9 @@ end
     # follows the evaluations before it, so `const M = 2N` sees the new `N`.
     function reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}},
             parsed::Vector{Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::IdSet{Type},
-            world::UInt, evaluated_world::UInt)
+            world::UInt, evaluated_world::UInt, worker_ps::AbstractVector)
         fresh = fresh_expressions(parsed)
+        survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         # Only a redefined type or a new assignment changes a global that other source reads.
         isempty(handled_types) && !any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh) &&
             return revision_errors
@@ -2071,7 +2076,7 @@ end
                 try
                     if method && (old = get(exs_infos, rex, nothing)) !== nothing
                         for info in old
-                            info isa SigInfo && handle_method_deletion!(info, rex, IdSet{Union{Method,Type}}(), latest)
+                            info isa SigInfo && handle_method_deletion!(info, rex, survivors, latest)
                         end
                     end
                     newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
@@ -2088,11 +2093,12 @@ end
                 end
             end
         end
+        isempty(survivors) || redefine_bindings!(revision_errors, survivors, Base.get_world_counter(), worker_ps)
         isempty(failures) || throw_deferred(first(failures)...)
         return revision_errors
     end
 else
-    reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}}, _parsed, ::IdSet{Type}, ::UInt, ::UInt) =
+    reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}}, _parsed, ::IdSet{Type}, ::UInt, ::UInt, _worker_ps) =
         revision_errors
 end
 
@@ -2801,7 +2807,7 @@ function _revise(; throw::Bool=false)
         isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, world, worker_ps)
         # Assignments whose unchanged source reads a struct or constant redefined above.
         __bpart__[] && !isempty(finished) &&
-            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world)
+            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps)
 
         # Error handling
         if interrupt
