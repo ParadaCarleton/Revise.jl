@@ -1953,6 +1953,7 @@ end
         pkgdata::PkgData
         file::String
         reads::Vector{Vector{Symbol}}
+        method::Bool   # a method definition, whose `reads` are those of its signature
     end
 
     # The global paths that `ex` reads, or `nothing` when `ex` is no top-level assignment.
@@ -1965,6 +1966,18 @@ end
         reads = add_global_reads!(Set{Vector{Symbol}}(), uex)
         return [path for path in reads if !(length(path) == 1 && path[1] in assigned)]
     end
+
+    # The global paths that the signature of the method definition `ex` reads, or `nothing`
+    # when `ex` defines no method. The body is left out: a call reads the latest world anyway.
+    function method_reads(ex::Expr)
+        uex = unwrap(ex)
+        isa(uex, Expr) && uex.head in (:function, :(=)) && !isempty(uex.args) || return nothing
+        is_method_signature(uex.args[1]) || return nothing
+        return collect(add_global_reads!(Set{Vector{Symbol}}(), uex.args[1]))
+    end
+
+    is_method_signature(@nospecialize(sig)) = isa(sig, Expr) &&
+        (sig.head === :call || (sig.head in (:where, :(::)) && is_method_signature(sig.args[1])))
 
     # Add each symbol and dotted path (`A.B.c`) in `ex` outside quoted code. Local names
     # count too: a local never names a changed global, unless it shadows one.
@@ -2013,8 +2026,13 @@ end
                     revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
                     for rex in keys(exs_infos)
                         reads = assignment_reads(rex.ex)
+                        method = false
+                        if reads === nothing
+                            reads = method_reads(rex.ex)
+                            method = true
+                        end
                         reads === nothing || isempty(reads) ||
-                            push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads))
+                            push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, method))
                     end
                 end
             end
@@ -2041,13 +2059,21 @@ end
             end
         end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
-        for (; mod, exs_infos, rex, pkgdata, file, reads) in global_assignments()
+        for (; mod, exs_infos, rex, pkgdata, file, reads, method) in global_assignments()
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
-            any(path -> global_path_value(seen, mod, path) !== global_path_value(latest, mod, path), reads) || continue
+            # A redefined type already re-evaluates the methods that dispatch on it.
+            changed(path) = (before = global_path_value(seen, mod, path)) !== global_path_value(latest, mod, path) &&
+                !(method && before isa Type && before in handled_types)
+            any(changed, reads) || continue
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
                 try
+                    if method && (old = get(exs_infos, rex, nothing)) !== nothing
+                        for info in old
+                            info isa SigInfo && handle_method_deletion!(info, rex, IdSet{Union{Method,Type}}(), latest)
+                        end
+                    end
                     newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
                     exs_infos[rex] = newexinfos
                     replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
