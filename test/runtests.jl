@@ -4486,6 +4486,7 @@ end
                 mkpath(dn)
                 fn = joinpath(dn, "DerivedWrapped.jl")
                 src = """
+                    __precompile__(false)
                     module DerivedWrapped
                     const Shape = @NamedTuple{a::Int, b::Int}
                     @inline dimensions(shape::Shape) = length(shape)
@@ -4512,7 +4513,6 @@ end
                 @test DerivedWrapped.pick(1) == :original
                 @test DerivedWrapped.pick("x") == :alias
             finally
-                rm_precompile("DerivedWrapped")
                 pop!(LOAD_PATH)
             end
         end
