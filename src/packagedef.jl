@@ -1805,7 +1805,8 @@ struct ReevalInfo
     ) = new(reeval, mod, exs_infos, rex, pkgdata, file)
 end
 
-function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reeval_list::IdSet{Union{Method,Type}}, world::UInt, worker_ps::AbstractVector)
+function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String}},
+        reeval_list::AbstractSet{<:Union{Method,Type}}, world::UInt, worker_ps::AbstractVector)
     reeval_infos = ReevalInfo[]
     # Names of the types in `reeval_list`, all of which are bound at `world`. A `TypeInfo`
     # outside this set cannot match; skipping it avoids reading, at `world`, a binding
@@ -1923,7 +1924,7 @@ function redefine_bindings!(revision_errors::Vector{Tuple{PkgData,String}}, reev
 end
 
 # The expressions of `parsed` that the revision evaluates: those absent from the old source.
-function fresh_expressions(parsed::Vector{Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
+function fresh_expressions(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
     fresh = Set{Tuple{Module,RelocatableExpr}}()
     for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
         mod_exs_infos_new isa ModuleExprsInfos || continue
@@ -2051,8 +2052,8 @@ end
     # changed since they last ran: since `world`, before the revision, or for an expression
     # the revision evaluated (`parsed` holds it), since `evaluated_world`. Each check
     # follows the evaluations before it, so `const M = 2N` sees the new `N`.
-    function reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}},
-            parsed::Vector{Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::IdSet{Type},
+    function reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
+            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::AbstractSet{<:Type},
             world::UInt, evaluated_world::UInt, worker_ps::AbstractVector)
         fresh = fresh_expressions(parsed)
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
@@ -2101,7 +2102,9 @@ end
         return revision_errors
     end
 else
-    reeval_dependent_assignments!(revision_errors::Vector{Tuple{PkgData,String}}, _parsed, ::IdSet{Type}, ::UInt, ::UInt, _worker_ps) =
+    reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
+            ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
+            ::UInt, ::UInt, ::AbstractVector) =
         revision_errors
 end
 
