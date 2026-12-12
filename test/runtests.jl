@@ -4442,6 +4442,40 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("derived methods")
+        @testset "derived methods" begin
+            # A method whose text is unchanged but whose signature names a redefined constant
+            # alias is defined again for the new type, and the old method goes.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "DerivedMethods", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "DerivedMethods.jl")
+                src = """
+                    module DerivedMethods
+                    const Point = @NamedTuple{a::Int, b::Int}
+                    area(p::Point) = p.a * length(p)
+                    make() = (a = 2, b = 3)
+                    end
+                    """
+                write(fn, src)
+                sleep(mtimedelay)
+                @eval using DerivedMethods
+                sleep(mtimedelay)
+                @test DerivedMethods.area(DerivedMethods.make()) == 4
+                src = replace(src, "@NamedTuple{a::Int, b::Int}" => "@NamedTuple{a::Int, c::Int}", "(a = 2, b = 3)" => "(a = 2, c = 3)")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedMethods.area(DerivedMethods.make()) == 4
+                @test length(methods(DerivedMethods.area)) == 1
+            finally
+                rm_precompile("DerivedMethods")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("derived globals")
         @testset "derived globals" begin
             # A global assignment whose text is unchanged but which reads a redefined struct
