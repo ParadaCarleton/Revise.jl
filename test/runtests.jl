@@ -4476,6 +4476,14 @@ end
         end
     end
 
+    do_test("dependent re-evaluation inputs") && @testset "dependent re-evaluation inputs" begin
+        revision_errors = Tuple{Revise.PkgData,String}[]
+        parsed_revisions = Tuple{Revise.PkgData,String,Int,Any,Revise.ModuleExprsInfos,Bool}[]
+        world = Base.get_world_counter()
+        @test Revise.reeval_dependent_assignments!(revision_errors, view(parsed_revisions, :),
+            Set{Type}(), world, world, Revise.AbstractWorker[]) === revision_errors
+    end
+
     if Revise.__bpart__[] && do_test("derived methods, wrapped and duplicated")
         @testset "derived methods, wrapped and duplicated" begin
             # A method written under a macro such as `@inline` follows its alias too, and a definition
