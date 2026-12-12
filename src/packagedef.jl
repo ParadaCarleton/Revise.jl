@@ -1969,8 +1969,11 @@ end
 
     # The global paths that the signature of the method definition `ex` reads, or `nothing`
     # when `ex` defines no method. The body is left out: a call reads the latest world anyway.
-    function method_reads(ex::Expr)
+    function method_reads(ex::Expr, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
         uex = unwrap(ex)
+        if isexpr(uex, :macrocall) && definitions !== nothing
+            any(definition -> definition isa SigInfo, definitions) || return nothing
+        end
         # `@inline f(x::T) = …` and other macro calls wrap the definition as their last argument.
         while isa(uex, Expr) && uex.head === :macrocall && length(uex.args) >= 3 && isa(uex.args[end], Expr)
             uex = unwrap(uex.args[end])
@@ -2028,11 +2031,11 @@ end
             for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 for (mod, exs_infos) in fileinfo.mod_exs_infos
                     revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
-                    for rex in keys(exs_infos)
+                    for (rex, definitions) in exs_infos
                         reads = assignment_reads(rex.ex)
                         method = false
                         if reads === nothing
-                            reads = method_reads(rex.ex)
+                            reads = method_reads(rex.ex, definitions)
                             method = true
                         end
                         reads === nothing || isempty(reads) ||

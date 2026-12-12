@@ -4494,6 +4494,11 @@ end
                     const Alias = Int
                     pick(::Int) = :original
                     pick(::Alias) = :alias
+                    const OBSERVATIONS = Ref(0)
+                    macro observe_definition(_definition::Expr)
+                        return :(OBSERVATIONS[] += 1)
+                    end
+                    @observe_definition placeholder(::Alias) = nothing
                     end
                     """
                 write(fn, src)
@@ -4502,6 +4507,7 @@ end
                 sleep(mtimedelay)
                 @test DerivedWrapped.dimensions(DerivedWrapped.make()) == 2
                 @test DerivedWrapped.pick(1) == :alias
+                @test DerivedWrapped.OBSERVATIONS[] == 1
                 src = replace(src, "@NamedTuple{a::Int, b::Int}" => "@NamedTuple{a::Int, c::Int, d::Int}",
                               "(a = 2, b = 3)" => "(a = 2, c = 3, d = 4)",
                               "const Alias = Int" => "const Alias = String")
@@ -4512,6 +4518,7 @@ end
                 @test length(methods(DerivedWrapped.dimensions)) == 1
                 @test DerivedWrapped.pick(1) == :original
                 @test DerivedWrapped.pick("x") == :alias
+                @test DerivedWrapped.OBSERVATIONS[] == 1
             finally
                 pop!(LOAD_PATH)
             end
