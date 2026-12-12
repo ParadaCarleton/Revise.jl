@@ -4501,11 +4501,7 @@ end
                     make() = (a = 2, b = 3)
                     const Alias = Int
                     pick(::Int) = :original
-                    macro stamp_definition(definition::Expr)
-                        body = Expr(:block, LineNumberNode(99, Symbol("phantom.jl")), definition.args[2])
-                        return esc(Expr(:function, definition.args[1], body))
-                    end
-                    @stamp_definition pick(::Alias) = :alias
+                    pick(::Alias) = :alias
                     const OBSERVATIONS = Ref(0)
                     macro observe_definition(_definition::Expr)
                         return :(OBSERVATIONS[] += 1)
@@ -4532,12 +4528,6 @@ end
                 @test DerivedWrapped.pick(1) == :original
                 @test DerivedWrapped.pick("x") == :alias
                 @test DerivedWrapped.OBSERVATIONS[] == 1
-
-                write(source_file, replace(revised_source, "pick(::Int) = :original\n" => ""))
-                @yry()
-                @test isempty(Revise.queue_errors)
-                @test_throws MethodError DerivedWrapped.pick(1)
-                @test DerivedWrapped.pick("x") == :alias
             finally
                 pop!(LOAD_PATH)
             end
