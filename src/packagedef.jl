@@ -1968,14 +1968,16 @@ end
         return [path for path in reads if !(length(path) == 1 && path[1] in assigned)]
     end
 
-    # The global paths that the signature of the method definition `ex` reads, or `nothing`
-    # when `ex` defines no method. The body is left out: a call reads the latest world anyway.
+    """
+    Return the global paths read by the method signature in `ex`.
+    Return `nothing` when `ex` has no method signature or a macro call recorded no methods.
+    """
     function method_reads(ex::Expr, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
         uex = unwrap(ex)
         if isexpr(uex, :macrocall) && definitions !== nothing
             any(definition -> definition isa SigInfo, definitions) || return nothing
         end
-        # `@inline f(x::T) = …` and other macro calls wrap the definition as their last argument.
+        # Look for the definition in the last argument of wrappers such as `@inline`.
         while isa(uex, Expr) && uex.head === :macrocall && length(uex.args) >= 3 && isa(uex.args[end], Expr)
             uex = unwrap(uex.args[end])
         end
@@ -2048,10 +2050,11 @@ end
         return assignments
     end
 
-    # Evaluate again, in load order and once each, the tracked assignments whose reads
-    # changed since they last ran: since `world`, before the revision, or for an expression
-    # the revision evaluated (`parsed` holds it), since `evaluated_world`. Each check
-    # follows the evaluations before it, so `const M = 2N` sees the new `N`.
+    """
+    Reevaluate tracked assignments and method definitions in load order when a dependency changes.
+    Compare current bindings with their values at `world`, before the revision.
+    Use `evaluated_world` for new expressions evaluated during this revision.
+    """
     function reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::AbstractSet{<:Type},
             world::UInt, evaluated_world::UInt, worker_ps::AbstractVector)
