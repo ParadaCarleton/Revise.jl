@@ -4476,6 +4476,48 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("derived methods, wrapped and duplicated")
+        @testset "derived methods, wrapped and duplicated" begin
+            # A method written under a macro such as `@inline` follows its alias too, and a definition
+            # the redefined method had replaced comes back.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "DerivedWrapped", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "DerivedWrapped.jl")
+                src = """
+                    module DerivedWrapped
+                    const Shape = @NamedTuple{a::Int, b::Int}
+                    @inline dimensions(shape::Shape) = length(shape)
+                    make() = (a = 2, b = 3)
+                    const Alias = Int
+                    pick(::Int) = :original
+                    pick(::Alias) = :alias
+                    end
+                    """
+                write(fn, src)
+                sleep(mtimedelay)
+                @eval using DerivedWrapped
+                sleep(mtimedelay)
+                @test DerivedWrapped.dimensions(DerivedWrapped.make()) == 2
+                @test DerivedWrapped.pick(1) == :alias
+                src = replace(src, "@NamedTuple{a::Int, b::Int}" => "@NamedTuple{a::Int, c::Int, d::Int}",
+                              "(a = 2, b = 3)" => "(a = 2, c = 3, d = 4)",
+                              "const Alias = Int" => "const Alias = String")
+                write(fn, src)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test DerivedWrapped.dimensions(DerivedWrapped.make()) == 3
+                @test length(methods(DerivedWrapped.dimensions)) == 1
+                @test DerivedWrapped.pick(1) == :original
+                @test DerivedWrapped.pick("x") == :alias
+            finally
+                rm_precompile("DerivedWrapped")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("derived globals")
         @testset "derived globals" begin
             # A global assignment whose text is unchanged but which reads a redefined struct
