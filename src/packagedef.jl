@@ -1972,7 +1972,7 @@ end
     function method_reads(ex::Expr)
         uex = unwrap(ex)
         # `@inline f(x::T) = …` and other macro calls wrap the definition as their last argument.
-        while isa(uex, Expr) && uex.head === :macrocall && length(uex.args) >= 3
+        while isa(uex, Expr) && uex.head === :macrocall && length(uex.args) >= 3 && isa(uex.args[end], Expr)
             uex = unwrap(uex.args[end])
         end
         isa(uex, Expr) && uex.head in (:function, :(=)) && !isempty(uex.args) || return nothing
