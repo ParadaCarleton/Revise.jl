@@ -5082,6 +5082,45 @@ end
                 pop!(LOAD_PATH)
             end
         end
+
+        @testset "struct revision (keyword method edited with the struct)" begin
+            # Only the hidden body function of `total` names `Outer`. It gets a new name on each evaluation,
+            # so a revision that edits `total` and replaces `Outer` must still re-evaluate it.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "StructKeywordBody", "src")
+                mkpath(dn)
+                pkg_code_v1 = """
+                    module StructKeywordBody
+                    struct Inner; a::Int; end
+                    struct Outer; inner::Inner; end
+                    total(x::Int; outer::Union{Outer,Nothing}) = x + (outer === nothing ? 0 : outer.inner.a)
+                    call() = total(1; outer=Outer(Inner(2)))
+                    end
+                    """
+                write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v1)
+                sleep(mtimedelay)
+                @eval using StructKeywordBody
+                sleep(mtimedelay)
+                @test StructKeywordBody.call() == 3
+
+                # `Inner` changes, so `Outer` is replaced, and the text of `total` changes too.
+                pkg_code_v2 = replace(pkg_code_v1,
+                    "struct Inner; a::Int; end" => "struct Inner; a::Int; b::Int; Inner(a) = new(a, 0); end",
+                    "= x + (" => "= 10x + (")
+                write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v2)
+                @yry()
+                @test @invokelatest(StructKeywordBody.call()) == 12
+
+                # Back again, as when a long-running session switches between branches.
+                write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v1)
+                @yry()
+                @test @invokelatest(StructKeywordBody.call()) == 3
+            finally
+                rm_precompile("StructKeywordBody")
+                pop!(LOAD_PATH)
+            end
+        end
     end
 
     if Revise.__bpart__[] && do_test("struct revision (issue #1022)")

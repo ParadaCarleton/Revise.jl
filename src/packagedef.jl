@@ -1805,9 +1805,27 @@ struct ReevalInfo
     ) = new(reeval, mod, exs_infos, rex, pkgdata, file)
 end
 
+"""
+Return the method of table `mt` in `world` whose signature is type-equal to `sig`, or `nothing`.
+The lookup also matches more specific methods that intersect `sig`; those are not the definition of `sig`.
+"""
+function method_with_signature(mt, @nospecialize(sig), world::UInt)
+    for match in Base._methods_by_ftype(sig, mt, -1, world)
+        sig <: match.method.sig && match.method.sig <: sig && return match.method
+    end
+    return nothing
+end
+
+"""
+Re-evaluate the tracked definitions of the types and methods in `reeval_list`, which were bound at `world`.
+Also re-evaluate a definition that this revision evaluated before it replaced a type in `handled_types`.
+"""
 function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String}},
-        reeval_list::AbstractSet{<:Union{Method,Type}}, world::UInt, worker_ps::AbstractVector)
+        reeval_list::AbstractSet{<:Union{Method,Type}}, handled_types::AbstractSet{<:Type},
+        world::UInt, worker_ps::AbstractVector)
     reeval_infos = ReevalInfo[]
+    evaluated_world = Base.get_world_counter()
+    replaced_names = [(Base.unwrap_unionall(T)::DataType).name for T in handled_types]
     # Names of the types in `reeval_list`, all of which are bound at `world`. A `TypeInfo`
     # outside this set cannot match; skipping it avoids reading, at `world`, a binding
     # created later in this revision (a backdated-const access).
@@ -1831,17 +1849,17 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                     for exinfo in exinfos
                         if exinfo isa SigInfo
                             mt, sig = exinfo
-                            ret = Base._methods_by_ftype(sig, mt, -1, world)
-                            isempty(ret) && continue
-                            for match in ret
-                                # `ret` also holds the more specific methods that intersect `sig`; only the
-                                # method `rex` defines has a signature type-equal to `sig`.
-                                method = match.method
-                                if method in reeval_list && sig <: method.sig && method.sig <: sig
-                                    push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
-                                    break
-                                end
+                            method = method_with_signature(mt, sig, world)
+                            if method === nothing
+                                # A signature that is new in this revision can name a replaced type:
+                                # the hidden body function of a keyword method gets a new name on each evaluation.
+                                any(name -> is_with_oldtypename(sig, name), replaced_names) || continue
+                                method = method_with_signature(mt, sig, evaluated_world)
+                                method === nothing && continue
+                            else
+                                method in reeval_list || continue
                             end
+                            push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
                         else exinfo::TypeInfo
                             typeinfo = exinfo
                             (typeinfo.typname.module, typeinfo.typname.name) in reeval_typenames || continue
@@ -2100,7 +2118,7 @@ end
                 end
             end
         end
-        isempty(survivors) || redefine_bindings!(revision_errors, survivors, Base.get_world_counter(), worker_ps)
+        isempty(survivors) || redefine_bindings!(revision_errors, survivors, IdSet{Type}(), Base.get_world_counter(), worker_ps)
         isempty(failures) || throw_deferred(first(failures)...)
         return revision_errors
     end
@@ -2813,7 +2831,7 @@ function _revise(; throw::Bool=false)
             end
         end
         # `reeval_list` also includes surviving duplicate definitions (issue #1105).
-        isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, world, worker_ps)
+        isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps)
         # Assignments whose unchanged source reads a struct or constant redefined above.
         __bpart__[] && !isempty(finished) &&
             reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps)
