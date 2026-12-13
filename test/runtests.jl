@@ -5098,6 +5098,7 @@ end
                     struct Outer; inner::Inner; end
                     total(x::Int; outer::Union{Outer,Nothing}) = x + (outer === nothing ? 0 : outer.inner.a)
                     call() = total(1; outer=Outer(Inner(2)))
+                    positional(outer::Outer) = outer.inner.a
                     end
                     """
                 write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v1)
@@ -5105,14 +5106,20 @@ end
                 @eval using StructKeywordBody
                 sleep(mtimedelay)
                 @test StructKeywordBody.call() == 3
+                previous_outer = StructKeywordBody.Outer(StructKeywordBody.Inner(2))
+                @test StructKeywordBody.positional(previous_outer) == 2
 
                 # `Inner` changes, so `Outer` is replaced, and the text of `total` changes too.
                 pkg_code_v2 = replace(pkg_code_v1,
                     "struct Inner; a::Int; end" => "struct Inner; a::Int; b::Int; Inner(a) = new(a, 0); end",
-                    "= x + (" => "= 10x + (")
+                    "= x + (" => "= 10x + (",
+                    "= outer.inner.a" => "= 10 + outer.inner.a")
                 write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v2)
                 @yry()
                 @test @invokelatest(StructKeywordBody.call()) == 12
+                current_outer = @invokelatest StructKeywordBody.Outer(StructKeywordBody.Inner(2))
+                @test @invokelatest(StructKeywordBody.positional(current_outer)) == 12
+                @test_throws MethodError @invokelatest(StructKeywordBody.positional(previous_outer))
 
                 # Back again, as when a long-running session switches between branches.
                 write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v1)
