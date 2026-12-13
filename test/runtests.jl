@@ -5084,7 +5084,9 @@ end
                 pop!(LOAD_PATH)
             end
         end
+    end
 
+    if Revise.__bpart__[] && do_test("struct revision (keyword method edited with the struct)")
         @testset "struct revision (keyword method edited with the struct)" begin
             # Only the hidden body function of `total` names `Outer`. It gets a new name on each evaluation,
             # so a revision that edits `total` and replaces `Outer` must still re-evaluate it.
