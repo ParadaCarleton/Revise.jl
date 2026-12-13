@@ -156,6 +156,8 @@ function is_with_oldtypename(@nospecialize(typlike), oldtypename::Core.TypeName)
         return is_with_oldtypename(typlike.a, oldtypename) || is_with_oldtypename(typlike.b, oldtypename)
     elseif typlike isa TypeVar
         return is_with_oldtypename(typlike.lb, oldtypename) || is_with_oldtypename(typlike.ub, oldtypename)
+    elseif typlike isa Core.TypeofVararg
+        return is_with_oldtypename(Base.unwrapva(typlike), oldtypename)
     end
     return false
 end

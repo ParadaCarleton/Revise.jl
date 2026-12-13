@@ -5102,6 +5102,7 @@ end
                     total(x::Int; outer::Union{Outer,Nothing}) = x + (outer === nothing ? 0 : outer.inner.a)
                     call() = total(1; outer=Outer(Inner(2)))
                     positional(outer::Outer) = outer.inner.a
+                    variadic(outers::Outer...) = length(outers)
                     end
                     """
                 write(source_file, initial_source)
@@ -5111,18 +5112,22 @@ end
                 @test StructKeywordBody.call() == 3
                 previous_outer = StructKeywordBody.Outer(StructKeywordBody.Inner(2))
                 @test StructKeywordBody.positional(previous_outer) == 2
+                @test StructKeywordBody.variadic(previous_outer) == 1
 
                 # `Inner` changes, so `Outer` is replaced, and the text of `total` changes too.
                 revised_source = replace(initial_source,
                     "struct Inner; a::Int; end" => "struct Inner; a::Int; b::Int; Inner(a) = new(a, 0); end",
                     "= x + (" => "= 10x + (",
-                    "= outer.inner.a" => "= 10 + outer.inner.a")
+                    "= outer.inner.a" => "= 10 + outer.inner.a",
+                    "= length(outers)" => "= 10 + length(outers)")
                 write(source_file, revised_source)
                 @yry()
                 @test @invokelatest(StructKeywordBody.call()) == 12
                 current_outer = @invokelatest StructKeywordBody.Outer(StructKeywordBody.Inner(2))
                 @test @invokelatest(StructKeywordBody.positional(current_outer)) == 12
                 @test_throws MethodError @invokelatest(StructKeywordBody.positional(previous_outer))
+                @test @invokelatest(StructKeywordBody.variadic(current_outer)) == 11
+                @test_throws MethodError @invokelatest(StructKeywordBody.variadic(previous_outer))
                 has_stale_body = any(keys(CodeTracking.method_info)) do key
                     Revise.is_with_oldtypename(key.sig, typeof(previous_outer).name) || return false
                     signature = Base.unwrap_unionall(key.sig)
