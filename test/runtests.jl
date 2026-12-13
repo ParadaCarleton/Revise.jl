@@ -7150,6 +7150,23 @@ do_test("Manifest re-extraction errors") && @testset "Manifest re-extraction err
     delete!(Revise.queue_errors, (pkgdata, file))   # leave global state clean
 end
 
+do_test("Deferred Requires signatures") && @testset "Deferred Requires signatures" begin
+    target_module = private_module()
+    method_source = :(read_deferred(::Int) = 1)
+    Core.eval(target_module, method_source)
+    inclusion = Revise.FileInfo(target_module)
+    push!(inclusion.cacheexprs, (target_module, method_source))
+    pkgdata = Revise.PkgData(Base.PkgId(nothing, "DeferredRequires"), "")
+    file = "deferred.jl" * Revise.requires_suffix
+    push!(pkgdata, file => inclusion)
+
+    Revise.extract_sigs_before_revision!(pkgdata, file, inclusion)
+    @test inclusion.parsed[] && inclusion.extracted[]
+    @test isempty(inclusion.cacheexprs)
+    definitions = inclusion.mod_exs_infos[target_module][Revise.RelocatableExpr(method_source)]
+    @test definitions !== nothing && any(definition -> definition isa Revise.SigInfo, definitions)
+end
+
 do_test("@require path switch") && @testset "@require path switch" begin
     # `@require` blocks are tracked under a synthetic "__@require__" filename that has
     # no corresponding file on disk. When a package's directory changes, `switch_basepath`
