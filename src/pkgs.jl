@@ -233,12 +233,18 @@ function maybe_parse_from_cache!(pkgdata::PkgData, file::AbstractString, fi::Fil
     return fi
 end
 
-# Reading the cache to look up where something was defined is best-effort: a file whose
-# snapshot is gone has no definitions to report. The loss is raised where it matters,
-# when the file is actually being revised.
 function try_parse_from_cache!(pkgdata::PkgData, file::AbstractString)
+    startswith(file, "REPL[") && return add_definitions_from_repl(file)
+    return try_parse_from_cache!(pkgdata, file, fileinfo(pkgdata, file))
+end
+
+"""
+Read the cached source for a specific inclusion of `file`.
+Return `nothing` if the original source snapshot is gone.
+"""
+function try_parse_from_cache!(pkgdata::PkgData, file::AbstractString, inclusion::FileInfo)
     try
-        return maybe_parse_from_cache!(pkgdata, file)
+        return maybe_parse_from_cache!(pkgdata, file, inclusion)
     catch err
         err isa StaleCacheError || rethrow()
         return nothing
@@ -289,7 +295,7 @@ is_not_populated(fi::FileInfo) =
 Extract the signatures of `file` unless they exist. A file can be parsed and still hold no signatures.
 """
 function extract_sigs_before_revision!(pkgdata::PkgData, file::AbstractString, fi::FileInfo)::Nothing
-    parsed = is_not_populated(fi) ? try_parse_from_cache!(pkgdata, file) : fi
+    parsed = is_not_populated(fi) ? try_parse_from_cache!(pkgdata, file, fi) : fi
     parsed === nothing || maybe_extract_sigs!(parsed)
     return nothing
 end
@@ -300,8 +306,7 @@ function maybe_extract_sigs_for_meths(meths)
         if methinfo === false
             pkgdata = get(pkgdatas, PkgId(m.module), nothing)
             pkgdata === nothing && continue
-            for file in srcfiles(pkgdata)
-                fi = fileinfo(pkgdata, file)
+            for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 extract_sigs_before_revision!(pkgdata, file, fi)
             end
         end
@@ -313,8 +318,7 @@ function maybe_extract_sigs_for_types(types)
         m = parentmodule(ty)
         pkgdata = get(pkgdatas, PkgId(m), nothing)
         pkgdata === nothing && continue
-        for file in srcfiles(pkgdata)
-            fi = fileinfo(pkgdata, file)
+        for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
             extract_sigs_before_revision!(pkgdata, file, fi)
         end
     end

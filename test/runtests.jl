@@ -5189,6 +5189,48 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (shared include)")
+        @testset "struct revision (shared include)" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "StructSharedInclude", "src")
+                mkpath(package_directory)
+                entry_file = joinpath(package_directory, "StructSharedInclude.jl")
+                type_file = joinpath(package_directory, "types.jl")
+                write(entry_file, """
+                    module StructSharedInclude
+                    include("types.jl")
+                    include("users.jl")
+                    module Child
+                    using ..StructSharedInclude: Parcel
+                    include("users.jl")
+                    end
+                    end
+                    """)
+                write(type_file, "struct Parcel; content::Int; end\n")
+                write(joinpath(package_directory, "users.jl"), "read_parcel(parcel::Parcel) = parcel.content\n")
+                sleep(mtimedelay)
+                @eval using StructSharedInclude
+                sleep(mtimedelay)
+                previous_parcel = StructSharedInclude.Parcel(2)
+                @test StructSharedInclude.read_parcel(previous_parcel) == 2
+                @test StructSharedInclude.Child.read_parcel(previous_parcel) == 2
+
+                write(type_file, "struct Parcel; content::Int; size::Int; end\n")
+                @yry(files=(type_file,))
+                @test isempty(Revise.queue_errors)
+                current_parcel = @invokelatest StructSharedInclude.Parcel(3, 4)
+                @test @invokelatest(StructSharedInclude.read_parcel(current_parcel)) == 3
+                @test @invokelatest(StructSharedInclude.Child.read_parcel(current_parcel)) == 3
+                @test_throws MethodError @invokelatest(StructSharedInclude.read_parcel(previous_parcel))
+                @test_throws MethodError @invokelatest(StructSharedInclude.Child.read_parcel(previous_parcel))
+            finally
+                rm_precompile("StructSharedInclude")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("type revision (first dependent method)")
         @testset "type revision (first dependent method)" begin
             test_directory = newtestdir()
