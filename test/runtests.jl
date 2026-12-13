@@ -5090,11 +5090,12 @@ end
         @testset "struct revision (keyword method edited with the struct)" begin
             # Only the hidden body function of `total` names `Outer`. It gets a new name on each evaluation,
             # so a revision that edits `total` and replaces `Outer` must still re-evaluate it.
-            testdir = newtestdir()
+            test_directory = newtestdir()
             try
-                dn = joinpath(testdir, "StructKeywordBody", "src")
-                mkpath(dn)
-                pkg_code_v1 = """
+                package_directory = joinpath(test_directory, "StructKeywordBody", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "StructKeywordBody.jl")
+                initial_source = """
                     module StructKeywordBody
                     struct Inner; a::Int; end
                     struct Outer; inner::Inner; end
@@ -5103,7 +5104,7 @@ end
                     positional(outer::Outer) = outer.inner.a
                     end
                     """
-                write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v1)
+                write(source_file, initial_source)
                 sleep(mtimedelay)
                 @eval using StructKeywordBody
                 sleep(mtimedelay)
@@ -5112,11 +5113,11 @@ end
                 @test StructKeywordBody.positional(previous_outer) == 2
 
                 # `Inner` changes, so `Outer` is replaced, and the text of `total` changes too.
-                pkg_code_v2 = replace(pkg_code_v1,
+                revised_source = replace(initial_source,
                     "struct Inner; a::Int; end" => "struct Inner; a::Int; b::Int; Inner(a) = new(a, 0); end",
                     "= x + (" => "= 10x + (",
                     "= outer.inner.a" => "= 10 + outer.inner.a")
-                write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v2)
+                write(source_file, revised_source)
                 @yry()
                 @test @invokelatest(StructKeywordBody.call()) == 12
                 current_outer = @invokelatest StructKeywordBody.Outer(StructKeywordBody.Inner(2))
@@ -5133,7 +5134,7 @@ end
                 @test !has_stale_body
 
                 # Back again, as when a long-running session switches between branches.
-                write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v1)
+                write(source_file, initial_source)
                 @yry()
                 @test @invokelatest(StructKeywordBody.call()) == 3
             finally

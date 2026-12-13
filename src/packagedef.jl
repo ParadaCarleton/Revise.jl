@@ -1815,7 +1815,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
         world::UInt, worker_ps::AbstractVector)
     reeval_infos = ReevalInfo[]
     evaluated_world = Base.get_world_counter()
-    replaced_names = [(Base.unwrap_unionall(T)::DataType).name for T in handled_types]
+    replaced_names = [(Base.unwrap_unionall(handled_type)::DataType).name for handled_type in handled_types]
     # Names of the types in `reeval_list`, all of which are bound at `world`. A `TypeInfo`
     # outside this set cannot match; skipping it avoids reading, at `world`, a binding
     # created later in this revision (a backdated-const access).
