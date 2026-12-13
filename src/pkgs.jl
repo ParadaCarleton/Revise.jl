@@ -301,28 +301,38 @@ function extract_sigs_before_revision!(pkgdata::PkgData, file::AbstractString, f
     return nothing
 end
 
-function maybe_extract_sigs_for_meths(meths)
-    for m in meths
-        methinfo = get(CodeTracking.method_info, MethodInfoKey(m), false)
-        if methinfo === false
-            pkgdata = get(pkgdatas, PkgId(m.module), nothing)
-            pkgdata === nothing && continue
-            for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
-                extract_sigs_before_revision!(pkgdata, file, fi)
-            end
-        end
-    end
+"""
+Extract signatures for packages with dependent methods missing from CodeTracking.
+"""
+function maybe_extract_sigs_for_meths(methods::AbstractSet{Method})
+    package_ids = (PkgId(method.module) for method in methods
+                   if !haskey(CodeTracking.method_info, MethodInfoKey(method)))
+    return extract_package_sigs_before_revision!(package_ids)
 end
 
-function maybe_extract_sigs_for_types(types)
-    for ty in types
-        m = parentmodule(ty)
-        pkgdata = get(pkgdatas, PkgId(m), nothing)
+"""
+Extract signatures for packages with dependent types.
+"""
+function maybe_extract_sigs_for_types(types::AbstractSet{<:Type})
+    package_ids = (PkgId(parentmodule(affected_type)) for affected_type in types)
+    return extract_package_sigs_before_revision!(package_ids)
+end
+
+"""
+Extract signatures once for each tracked package in `package_ids`.
+"""
+function extract_package_sigs_before_revision!(package_ids::Base.Generator)
+    processed_packages = Set{PkgId}()
+    for package_id in package_ids
+        package_id in processed_packages && continue
+        pkgdata = get(pkgdatas, package_id, nothing)
         pkgdata === nothing && continue
-        for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
-            extract_sigs_before_revision!(pkgdata, file, fi)
+        push!(processed_packages, package_id)
+        for (file, inclusion) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+            extract_sigs_before_revision!(pkgdata, file, inclusion)
         end
     end
+    return nothing
 end
 
 """

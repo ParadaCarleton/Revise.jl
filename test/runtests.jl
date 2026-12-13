@@ -5166,7 +5166,11 @@ end
                     end
                     """
                 write(type_file, "struct Parcel; a::Int; end\n")
-                write(joinpath(package_directory, "users.jl"), "content(parcel::Parcel) = parcel.a\n")
+                write(joinpath(package_directory, "users.jl"), """
+                    content(parcel::Parcel) = parcel.a
+                    struct Envelope; parcel::Parcel; end
+                    struct Box; parcel::Parcel; end
+                    """)
                 write(joinpath(package_directory, "dropped.jl"), "dropped() = 1\n")
                 write(entry_file, entry_source)
                 sleep(mtimedelay)
@@ -5182,6 +5186,8 @@ end
                 current_parcel = @invokelatest StructDroppedInclude.Parcel(3)
                 @test @invokelatest(StructDroppedInclude.content(current_parcel)) == 3
                 @test_throws MethodError @invokelatest(StructDroppedInclude.content(previous_parcel))
+                @test fieldtype(StructDroppedInclude.Envelope, :parcel) === typeof(current_parcel)
+                @test fieldtype(StructDroppedInclude.Box, :parcel) === typeof(current_parcel)
             finally
                 rm_precompile("StructDroppedInclude")
                 pop!(LOAD_PATH)
