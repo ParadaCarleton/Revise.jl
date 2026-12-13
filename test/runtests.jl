@@ -3304,6 +3304,8 @@ end
             m = @which ReviseTestPrivate.methspecificity(1)
             @test m.sig.parameters[2] === Integer
         end
+        deleted_key = Revise.MethodInfoKey(only(exsig1.second))
+        @test Revise.resolve_signature_method(deleted_key, Base.get_world_counter()) === nothing
     end
 
     # Repairing an orphaned binding requires binding partitions (`delete_binding`, 1.12+).

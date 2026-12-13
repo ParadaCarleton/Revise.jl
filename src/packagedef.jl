@@ -1806,17 +1806,6 @@ struct ReevalInfo
 end
 
 """
-Return the method of table `mt` in `world` whose signature is type-equal to `sig`, or `nothing`.
-The lookup also matches more specific methods that intersect `sig`; those are not the definition of `sig`.
-"""
-function method_with_signature(mt, @nospecialize(sig), world::UInt)
-    for match in Base._methods_by_ftype(sig, mt, -1, world)
-        sig <: match.method.sig && match.method.sig <: sig && return match.method
-    end
-    return nothing
-end
-
-"""
 Re-evaluate the tracked definitions of the types and methods in `reeval_list`, which were bound at `world`.
 Also re-evaluate a definition that this revision evaluated before it replaced a type in `handled_types`.
 """
@@ -1848,13 +1837,13 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                     exinfos === nothing && continue
                     for exinfo in exinfos
                         if exinfo isa SigInfo
-                            mt, sig = exinfo
-                            method = method_with_signature(mt, sig, world)
+                            key = MethodInfoKey(exinfo)
+                            method = resolve_signature_method(key, world)
                             if method === nothing
                                 # A signature that is new in this revision can name a replaced type:
                                 # the hidden body function of a keyword method gets a new name on each evaluation.
-                                any(name -> is_with_oldtypename(sig, name), replaced_names) || continue
-                                method = method_with_signature(mt, sig, evaluated_world)
+                                any(name -> is_with_oldtypename(key.sig, name), replaced_names) || continue
+                                method = resolve_signature_method(key, evaluated_world)
                                 method === nothing && continue
                             else
                                 method in reeval_list || continue
@@ -2328,13 +2317,19 @@ function _retry()
     revise()
 end
 
-# Resolve the least-specific type-equal method for a tracked signature, or `nothing`
-# if no matching method currently exists.
+"""
+Find the type-equal method for `key` at `world`.
+Return `nothing` if the method table has no exact match.
+"""
 function resolve_signature_method(key::MethodInfoKey, world::UInt)
-    mt, sig = key
-    ret = Base._methods_by_ftype(sig, mt, -1, world)
-    isempty(ret) && return nothing
-    return ret[end].method
+    signature = key.sig
+    matches = Base._methods_by_ftype(signature, key.mt, -1, world)
+    matches === nothing && return nothing
+    for match in matches
+        method = (match::Core.MethodMatch).method
+        signature <: method.sig && method.sig <: signature && return method
+    end
+    return nothing
 end
 
 # A duplicate signature only matters when its package is actually precompiled: the
