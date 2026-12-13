@@ -1838,15 +1838,13 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                     for exinfo in exinfos
                         if exinfo isa SigInfo
                             key = MethodInfoKey(exinfo)
-                            method = resolve_signature_method(key, world)
-                            if method === nothing
-                                # A signature that is new in this revision can name a replaced type:
-                                # the hidden body function of a keyword method gets a new name on each evaluation.
-                                any(name -> is_with_oldtypename(key.sig, name), replaced_names) || continue
-                                method = resolve_signature_method(key, evaluated_world)
-                                method === nothing && continue
-                            else
+                            method = resolve_signature_method(key, evaluated_world)
+                            # A new method can retain a replaced type even when its signature also existed at `world`.
+                            if method !== nothing && method.primary_world <= world
                                 method in reeval_list || continue
+                            elseif method === nothing || !any(name -> is_with_oldtypename(key.sig, name), replaced_names)
+                                method = resolve_signature_method(key, world)
+                                method !== nothing && method in reeval_list || continue
                             end
                             push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
                         else exinfo::TypeInfo
