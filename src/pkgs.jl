@@ -209,25 +209,26 @@ function note_rewritten_cache(id::PkgId)
 end
 
 function maybe_parse_from_cache!(pkgdata::PkgData, file::AbstractString, fi::FileInfo)
-    if (isempty(fi.mod_exs_infos) && !fi.parsed[]) && (!isempty(fi.cachefile) || !isempty(fi.cacheexprs))
-        if !isempty(fi.cachefile) && !cached_source_is_current(pkgdata, fi)
+    if is_not_populated(fi)
+        if !isempty(fi.cachefile)
             id = PkgId(pkgdata)
-            note_rewritten_cache(id)
-            throw(StaleCacheError(id, joinpath(basedir(pkgdata), file)))
+            if !cached_source_is_current(pkgdata, fi)
+                note_rewritten_cache(id)
+                throw(StaleCacheError(id, joinpath(basedir(pkgdata), file)))
+            end
+            source = read_from_cache(pkgdata, file, fi)
+            source_path = joinpath(basedir(pkgdata), file)
+            cached_source_path = get(cache_file_key, source_path, source_path)
+            including_module = first(keys(fi.mod_exs_infos))
+            result = parse_and_maybe_eval_source!(fi.mod_exs_infos, source, cached_source_path, including_module; mapexpr=fi.mapexpr)
+            result.success || @error "failed to parse cache file source text for $file"
+            if result.donotparse
+                fi.parsed[] = true
+                return fi
+            end
         end
-        # Source was never parsed, get it from the precompile cache
-        src = read_from_cache(pkgdata, file, fi)
-        filep = joinpath(basedir(pkgdata), file)
-        filec = get(cache_file_key, filep, filep)
-        topmod = first(keys(fi.mod_exs_infos))
-        pr = parse_and_maybe_eval_source!(fi.mod_exs_infos, src, filec, topmod; mapexpr=fi.mapexpr)
-        if !pr.success
-            @error "failed to parse cache file source text for $file"
-        end
-        if !pr.donotparse
-            add_modexs!(fi, fi.cacheexprs)
-            empty!(fi.cacheexprs)
-        end
+        add_modexs!(fi, fi.cacheexprs)
+        empty!(fi.cacheexprs)
         fi.parsed[] = true
     end
     return fi
