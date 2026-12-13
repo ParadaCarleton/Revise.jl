@@ -5120,6 +5120,15 @@ end
                 current_outer = @invokelatest StructKeywordBody.Outer(StructKeywordBody.Inner(2))
                 @test @invokelatest(StructKeywordBody.positional(current_outer)) == 12
                 @test_throws MethodError @invokelatest(StructKeywordBody.positional(previous_outer))
+                has_stale_body = any(keys(CodeTracking.method_info)) do key
+                    Revise.is_with_oldtypename(key.sig, typeof(previous_outer).name) || return false
+                    signature = Base.unwrap_unionall(key.sig)
+                    signature isa DataType && !isempty(signature.parameters) || return false
+                    body_type = first(signature.parameters)
+                    return body_type isa DataType && body_type.name.module === StructKeywordBody &&
+                        startswith(String(body_type.name.name), "#total#")
+                end
+                @test !has_stale_body
 
                 # Back again, as when a long-running session switches between branches.
                 write(joinpath(dn, "StructKeywordBody.jl"), pkg_code_v1)

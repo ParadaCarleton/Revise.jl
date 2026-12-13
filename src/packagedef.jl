@@ -1081,21 +1081,22 @@ function handle_method_deletion!(siginfo::SigInfo, rex::RelocatableExpr,
             end
         end
         Base.delete_method(m)
-        # Remove the entries from CodeTracking data
-        delete!(CodeTracking.method_info, MethodInfoKey(siginfo))
-        # Remove frame from JuliaInterpreter, if applicable. Otherwise debuggers
-        # may erroneously work with outdated code (265-like problems)
-        if haskey(JuliaInterpreter.framedict, m)
-            delete!(JuliaInterpreter.framedict, m)
-        end
-        if isdefined(m, :generator)
-            # defensively delete all generated functions
-            empty!(JuliaInterpreter.genframedict)
-        end
+        clear_method_tracking!(MethodInfoKey(siginfo), m)
     else
         @debug "FailedSigDeletion" _group="Action" time=time() deltainfo=(siginfo,world)
     end
     nothing
+end
+
+"""
+Remove the source record and interpreter frame for a deleted method.
+Clear the generated-function frame cache if the method had a generator.
+"""
+function clear_method_tracking!(key::MethodInfoKey, method::Method)
+    delete!(CodeTracking.method_info, key)
+    delete!(JuliaInterpreter.framedict, method)
+    isdefined(method, :generator) && empty!(JuliaInterpreter.genframedict)
+    return nothing
 end
 
 function handle_type_deletion!(
@@ -1896,6 +1897,9 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
             try
                 delete_method_on_workers(reeval, worker_ps)
                 Base.delete_method(reeval)
+                if reeval.primary_world > world
+                    clear_method_tracking!(MethodInfoKey(reeval), reeval)
+                end
             catch err
                 handle_caught(err, catch_backtrace(), "ReevalDeleteMethodFailed"; deltainfo=(reeval.sig, MethodSummary(reeval)))
             end
