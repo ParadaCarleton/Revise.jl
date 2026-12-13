@@ -285,6 +285,15 @@ end
 is_not_populated(fi::FileInfo) =
     (isempty(fi.mod_exs_infos) && !fi.parsed[]) && (!isempty(fi.cachefile) || !isempty(fi.cacheexprs))
 
+"""
+Extract the signatures of `file` unless they exist. A file can be parsed and still hold no signatures.
+"""
+function extract_sigs_before_revision!(pkgdata::PkgData, file::AbstractString, fi::FileInfo)::Nothing
+    parsed = is_not_populated(fi) ? try_parse_from_cache!(pkgdata, file) : fi
+    parsed === nothing || maybe_extract_sigs!(parsed)
+    return nothing
+end
+
 function maybe_extract_sigs_for_meths(meths)
     for m in meths
         methinfo = get(CodeTracking.method_info, MethodInfoKey(m), false)
@@ -293,10 +302,7 @@ function maybe_extract_sigs_for_meths(meths)
             pkgdata === nothing && continue
             for file in srcfiles(pkgdata)
                 fi = fileinfo(pkgdata, file)
-                if is_not_populated(fi)
-                    fi = try_parse_from_cache!(pkgdata, file)
-                    fi === nothing || instantiate_sigs!(fi.mod_exs_infos)
-                end
+                extract_sigs_before_revision!(pkgdata, file, fi)
             end
         end
     end
@@ -309,10 +315,7 @@ function maybe_extract_sigs_for_types(types)
         pkgdata === nothing && continue
         for file in srcfiles(pkgdata)
             fi = fileinfo(pkgdata, file)
-            if is_not_populated(fi)
-                fi = try_parse_from_cache!(pkgdata, file)
-                fi === nothing || instantiate_sigs!(fi.mod_exs_infos)
-            end
+            extract_sigs_before_revision!(pkgdata, file, fi)
         end
     end
 end

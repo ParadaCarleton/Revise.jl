@@ -5149,6 +5149,45 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision (include removed with the struct change)")
+        @testset "struct revision (include removed with the struct change)" begin
+            # A removed include makes Revise read every file, without signatures.
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "StructDroppedInclude", "src")
+                mkpath(package_directory)
+                entry_file = joinpath(package_directory, "StructDroppedInclude.jl")
+                type_file = joinpath(package_directory, "types.jl")
+                entry_source = """
+                    module StructDroppedInclude
+                    include("types.jl")
+                    include("users.jl")
+                    include("dropped.jl")
+                    end
+                    """
+                write(type_file, "struct Parcel; a::Int; end\n")
+                write(joinpath(package_directory, "users.jl"), "content(parcel::Parcel) = parcel.a\n")
+                write(joinpath(package_directory, "dropped.jl"), "dropped() = 1\n")
+                write(entry_file, entry_source)
+                sleep(mtimedelay)
+                @eval using StructDroppedInclude
+                sleep(mtimedelay)
+                previous_parcel = StructDroppedInclude.Parcel(2)
+                @test StructDroppedInclude.content(previous_parcel) == 2
+
+                write(type_file, "struct Parcel; a::Int; b::Int; Parcel(a) = new(a, 0); end\n")
+                write(entry_file, replace(entry_source, "include(\"dropped.jl\")\n" => ""))
+                @yry()
+                current_parcel = @invokelatest StructDroppedInclude.Parcel(3)
+                @test @invokelatest(StructDroppedInclude.content(current_parcel)) == 3
+                @test_throws MethodError @invokelatest(StructDroppedInclude.content(previous_parcel))
+            finally
+                rm_precompile("StructDroppedInclude")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("type revision (first dependent method)")
         @testset "type revision (first dependent method)" begin
             test_directory = newtestdir()
