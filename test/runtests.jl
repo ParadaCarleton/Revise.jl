@@ -5177,7 +5177,8 @@ end
 
                 write(type_file, "struct Parcel; a::Int; b::Int; Parcel(a) = new(a, 0); end\n")
                 write(entry_file, replace(entry_source, "include(\"dropped.jl\")\n" => ""))
-                @yry()
+                @yry(files=(type_file, entry_file))
+                @test isempty(Revise.queue_errors)
                 current_parcel = @invokelatest StructDroppedInclude.Parcel(3)
                 @test @invokelatest(StructDroppedInclude.content(current_parcel)) == 3
                 @test_throws MethodError @invokelatest(StructDroppedInclude.content(previous_parcel))
