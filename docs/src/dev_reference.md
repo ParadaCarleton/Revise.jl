@@ -105,6 +105,11 @@ Revise.revise_file_now
 Revise.redefine_bindings!
 Revise.resolve_signature_method
 Revise.clear_method_tracking!
+Revise.try_parse_from_cache!
+Revise.extract_sigs_before_revision!
+Revise.maybe_extract_sigs_for_meths
+Revise.maybe_extract_sigs_for_types
+Revise.extract_package_sigs_before_revision!
 Revise.hold_cache!
 Revise.cache_snapshot_is_valid
 Revise.cached_source_is_current
