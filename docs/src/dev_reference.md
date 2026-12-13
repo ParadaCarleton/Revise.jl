@@ -102,6 +102,9 @@ Revise.remove_callback
 
 ```@docs
 Revise.revise_file_now
+Revise.redefine_bindings!
+Revise.resolve_signature_method
+Revise.clear_method_tracking!
 Revise.hold_cache!
 Revise.cache_snapshot_is_valid
 Revise.cached_source_is_current
