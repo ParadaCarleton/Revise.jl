@@ -5132,6 +5132,51 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("type revision (first dependent method)")
+        @testset "type revision (first dependent method)" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "FreshTypeDependent", "src")
+                mkpath(package_directory)
+                entry_file = joinpath(package_directory, "FreshTypeDependent.jl")
+                type_file = joinpath(package_directory, "request.jl")
+                entry_source = """
+                    module FreshTypeDependent
+                    include("request.jl")
+                    end
+                    """
+                type_source = """
+                    if true
+                        abstract type Request end
+                        witness(::typeof(Request)) = :initial
+                    end
+                    """
+                write(entry_file, entry_source)
+                write(type_file, type_source)
+                sleep(mtimedelay)
+                @eval using FreshTypeDependent
+                sleep(mtimedelay)
+
+                # Interpret the whole block to track the abstract type before changing it.
+                tracked_type_source = replace(type_source, ":initial" => ":tracked")
+                write(type_file, tracked_type_source)
+                @yry(files=(type_file,))
+                previous_request = FreshTypeDependent.Request
+                @test @invokelatest(FreshTypeDependent.witness(previous_request)) === :tracked
+
+                write(entry_file, replace(entry_source, "end\n" => "accept(::Type{Request}) = :accepted\nend\n"))
+                write(type_file, replace(tracked_type_source, "Request end" => "Request{T} end"))
+                @yry(files=(entry_file, type_file))
+                @test isempty(Revise.queue_errors)
+                @test @invokelatest(FreshTypeDependent.accept(FreshTypeDependent.Request)) === :accepted
+                @test_throws MethodError @invokelatest(FreshTypeDependent.accept(previous_request))
+            finally
+                rm_precompile("FreshTypeDependent")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("struct revision (issue #1022)")
         @testset "struct revision (issue #1022)" begin
             # Editing only the default value of a `@kwdef` struct (or any other change

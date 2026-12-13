@@ -2824,7 +2824,9 @@ function _revise(; throw::Bool=false)
             end
         end
         # `reeval_list` also includes surviving duplicate definitions (issue #1105).
-        isempty(reeval_list) || redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps)
+        if !isempty(reeval_list) || !isempty(handled_types)
+            redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps)
+        end
         # Assignments whose unchanged source reads a struct or constant redefined above.
         __bpart__[] && !isempty(finished) &&
             reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps)
