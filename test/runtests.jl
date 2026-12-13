@@ -5088,8 +5088,8 @@ end
 
     if Revise.__bpart__[] && do_test("struct revision (keyword method edited with the struct)")
         @testset "struct revision (keyword method edited with the struct)" begin
-            # Only the hidden body function of `total` names `Outer`. It gets a new name on each evaluation,
-            # so a revision that edits `total` and replaces `Outer` must still re-evaluate it.
+            # The keyword body of `total` uses `Outer` in its signature.
+            # Each evaluation assigns a new name to the keyword body.
             test_directory = newtestdir()
             try
                 package_directory = joinpath(test_directory, "StructKeywordBody", "src")

@@ -1807,8 +1807,8 @@ struct ReevalInfo
 end
 
 """
-Re-evaluate the tracked definitions of the types and methods in `reeval_list`, which were bound at `world`.
-Also re-evaluate a definition that this revision evaluated before it replaced a type in `handled_types`.
+Reevaluate the methods and types selected in `reeval_list` at `world`.
+Reevaluate fresh methods with an obsolete type from `handled_types` in their signatures.
 """
 function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String}},
         reeval_list::AbstractSet{<:Union{Method,Type}}, handled_types::AbstractSet{<:Type},
