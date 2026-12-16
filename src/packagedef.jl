@@ -1807,23 +1807,21 @@ struct ReevalInfo
 end
 
 """
-    find_superseded_types!(replaced_names, reeval_typenames, evaluated_world) -> Set{Tuple{Module,Symbol}}
-
-Add to `replaced_names` the type name of each binding in `reeval_typenames` whose value at `evaluated_world` is a fresh type that
-`redefine_bindings!` replaces. Return the `(module, name)` of the fresh structs to re-evaluate because a field type names
-a superseded type, found transitively; a re-evaluated struct adds its own fresh type name to `replaced_names`.
+Record the type names at `evaluated_world` for bindings selected for re-evaluation.
+Find tracked types with direct or transitive dependencies on those names.
+Add their type names to `replaced_names` and return their bindings.
 """
-function find_superseded_types!(replaced_names::Vector{Core.TypeName}, reeval_typenames::Set{Tuple{Module,Symbol}}, evaluated_world::UInt)
-    # The type a binding holds now, when it is not the type the revision queued for re-evaluation.
-    current_type(modname, name) = Base.invoke_in_world(evaluated_world, isdefinedglobal, modname, name) ?
-        Base.unwrap_unionall(Base.invoke_in_world(evaluated_world, getglobal, modname, name)) : nothing
-    for (modname, name) in reeval_typenames
-        typ = current_type(modname, name)
-        typ isa DataType && typ.name.module === modname && typ.name.name === name || continue
+function find_superseded_types!(replaced_names::AbstractVector{Core.TypeName},
+        reeval_typenames::AbstractSet{GlobalRef}, evaluated_world::UInt)
+    current_type(binding::GlobalRef) = Base.invoke_in_world(evaluated_world, isdefinedglobal, binding.mod, binding.name) ?
+        Base.unwrap_unionall(Base.invoke_in_world(evaluated_world, getglobal, binding.mod, binding.name)) : nothing
+    for binding in reeval_typenames
+        typ = current_type(binding)
+        typ isa DataType && typ.name.module === binding.mod && typ.name.name === binding.name || continue
         # A type already in `replaced_names` is the queued one; a different name means a fresh type.
         typ.name in replaced_names || push!(replaced_names, typ.name)
     end
-    superseded = Set{Tuple{Module,Symbol}}()
+    superseded = Set{GlobalRef}()
     grew = true
     while grew
         grew = false
@@ -1832,12 +1830,12 @@ function find_superseded_types!(replaced_names::Vector{Core.TypeName}, reeval_ty
             exinfos === nothing && continue
             for exinfo in exinfos
                 exinfo isa TypeInfo || continue
-                key = (exinfo.typname.module, exinfo.typname.name)
-                (key in reeval_typenames || key in superseded) && continue
-                typ = current_type(key...)
+                binding = GlobalRef(exinfo.typname.module, exinfo.typname.name)
+                (binding in reeval_typenames || binding in superseded) && continue
+                typ = current_type(binding)
                 typ isa DataType || continue
                 type_depends_on_names(typ, replaced_names) || continue
-                push!(superseded, key)
+                push!(superseded, binding)
                 push!(replaced_names, typ.name)
                 grew = true
             end
@@ -1859,11 +1857,11 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
     # Names of the types in `reeval_list`, all of which are bound at `world`. A `TypeInfo`
     # outside this set cannot match; skipping it avoids reading, at `world`, a binding
     # created later in this revision (a backdated-const access).
-    reeval_typenames = Set{Tuple{Module,Symbol}}()
+    reeval_typenames = Set{GlobalRef}()
     for reeval in reeval_list
         reeval isa Type || continue
         dt = Base.unwrap_unionall(reeval)
-        dt isa DataType && push!(reeval_typenames, (dt.name.module, dt.name.name))
+        dt isa DataType && push!(reeval_typenames, GlobalRef(dt.name.module, dt.name.name))
     end
     # Types evaluated earlier in this revision that the re-evaluations below supersede. A type in
     # `reeval_list` is bound at `world`; an edited definition of it may have been evaluated since, and
@@ -1898,16 +1896,16 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                             push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
                         else exinfo::TypeInfo
                             typeinfo = exinfo
-                            typename_key = (typeinfo.typname.module, typeinfo.typname.name)
-                            if typename_key in superseded_typenames
+                            binding = GlobalRef(typeinfo.typname.module, typeinfo.typname.name)
+                            if binding in superseded_typenames
                                 # Read the selected generation at the evaluated world.
-                                typ = Base.invoke_in_world(evaluated_world, getglobal, typename_key...)
+                                typ = Base.invoke_in_world(evaluated_world, getglobal, binding.mod, binding.name)
                                 typ isa Type && push!(reeval_infos, ReevalInfo(typ, mod, exs_infos, rex, pkgdata, file))
                                 continue
                             end
-                            typename_key in reeval_typenames || continue
-                            if Base.invoke_in_world(world, isdefinedglobal, typeinfo.typname.module, typeinfo.typname.name)
-                                typ = Base.invoke_in_world(world, getglobal, typeinfo.typname.module, typeinfo.typname.name)
+                            binding in reeval_typenames || continue
+                            if Base.invoke_in_world(world, isdefinedglobal, binding.mod, binding.name)
+                                typ = Base.invoke_in_world(world, getglobal, binding.mod, binding.name)
                                 if typ isa Type && typ in reeval_list
                                     push!(reeval_infos, ReevalInfo(typ, mod, exs_infos, rex, pkgdata, file))
                                 end
