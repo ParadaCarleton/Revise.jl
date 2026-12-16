@@ -2464,103 +2464,105 @@ end
             # Rebuild an unchanged field type and then replace the edited struct again.
             # Check that new methods and structs use the final type.
             test_directory = newtestdir()
-            package_directory = joinpath(test_directory, "RedefTwice", "src")
-            mkpath(package_directory)
-            initial_sources = Dict(
-                "RedefTwice.jl" => """
-                    module RedefTwice
-                    const ROUND_EVALUATIONS = Ref(0)
-                    include("draws.jl")
-                    include("problem.jl")
-                    include("solve.jl")
-                    end
-                    """,
-                "draws.jl" => """
-                    struct Draws{T<:Real}
-                        counts::Vector{Int}
-                    end
-                    struct Points{T<:Real}
-                        draws::Draws{T}
-                    end
-                    """,
-                "problem.jl" => """
-                    struct Problem{T<:Real}
-                        draws::Draws{T}
-                        points::Points{T}
-                    end
-                    """,
-                "solve.jl" => """
-                    marker() = 1
-                    abstract type AbstractRole{P} end
-                    struct ExistingRole <: AbstractRole{Problem} end
-                    role_name(::ExistingRole) = :existing
-                    """)
-            for (filename, source_code) in initial_sources
-                write(joinpath(package_directory, filename), source_code)
-            end
-            sleep(mtimedelay)
-            @eval using RedefTwice
-            sleep(mtimedelay)
-            @test RedefTwice.marker() == 1
-            revised_sources = Dict(
-                "draws.jl" => """
-                    abstract type AbstractDraws{T<:Real} end
-                    struct Draws{T<:Real} <: AbstractDraws{T}
-                        counts::Vector{Int}
-                    end
-                    struct Points{T<:Real}
-                        draws::Draws{T}
-                    end
-                    """,
-                "problem.jl" => """
-                    abstract type AbstractProblem{T<:Real} end
-                    struct Problem{T<:Real} <: AbstractProblem{T}
-                        draws::Draws{T}
-                        points::Points{T}
-                    end
-                    """,
-                "solve.jl" => """
-                    marker() = 1
-                    abstract type AbstractRole{P} end
-                    struct ExistingRole <: AbstractRole{Problem} end
-                    role_name(::ExistingRole) = :existing
-                    if true
-                        ROUND_EVALUATIONS[] += 1
-                        struct Round{T<:Real}
-                            problem::Problem{T}
-                            index::Int
+            try
+                package_directory = joinpath(test_directory, "RedefTwice", "src")
+                mkpath(package_directory)
+                initial_sources = Dict(
+                    "RedefTwice.jl" => """
+                        module RedefTwice
+                        const ROUND_EVALUATIONS = Ref(0)
+                        include("draws.jl")
+                        include("problem.jl")
+                        include("solve.jl")
                         end
-                        struct RoundBatch{T<:Real}
-                            round::Round{T}
+                        """,
+                    "draws.jl" => """
+                        struct Draws{T<:Real}
+                            counts::Vector{Int}
                         end
-                        count_draws(problem::Problem{T}) where {T<:Real} = length(problem.draws.counts)
-                    end
-                    struct Role <: AbstractRole{Problem} end
-                    struct Constraint{P<:Problem} end
-                    struct Container
-                        constraint::Constraint
-                    end
-                    """)
-            for (filename, source_code) in revised_sources
-                write(joinpath(package_directory, filename), source_code)
+                        struct Points{T<:Real}
+                            draws::Draws{T}
+                        end
+                        """,
+                    "problem.jl" => """
+                        struct Problem{T<:Real}
+                            draws::Draws{T}
+                            points::Points{T}
+                        end
+                        """,
+                    "solve.jl" => """
+                        marker() = 1
+                        abstract type AbstractRole{P} end
+                        struct ExistingRole <: AbstractRole{Problem} end
+                        role_name(::ExistingRole) = :existing
+                        """)
+                for (filename, source_code) in initial_sources
+                    write(joinpath(package_directory, filename), source_code)
+                end
+                sleep(mtimedelay)
+                @eval using RedefTwice
+                sleep(mtimedelay)
+                @test RedefTwice.marker() == 1
+                revised_sources = Dict(
+                    "draws.jl" => """
+                        abstract type AbstractDraws{T<:Real} end
+                        struct Draws{T<:Real} <: AbstractDraws{T}
+                            counts::Vector{Int}
+                        end
+                        struct Points{T<:Real}
+                            draws::Draws{T}
+                        end
+                        """,
+                    "problem.jl" => """
+                        abstract type AbstractProblem{T<:Real} end
+                        struct Problem{T<:Real} <: AbstractProblem{T}
+                            draws::Draws{T}
+                            points::Points{T}
+                        end
+                        """,
+                    "solve.jl" => """
+                        marker() = 1
+                        abstract type AbstractRole{P} end
+                        struct ExistingRole <: AbstractRole{Problem} end
+                        role_name(::ExistingRole) = :existing
+                        if true
+                            ROUND_EVALUATIONS[] += 1
+                            struct Round{T<:Real}
+                                problem::Problem{T}
+                                index::Int
+                            end
+                            struct RoundBatch{T<:Real}
+                                round::Round{T}
+                            end
+                            count_draws(problem::Problem{T}) where {T<:Real} = length(problem.draws.counts)
+                        end
+                        struct Role <: AbstractRole{Problem} end
+                        struct Constraint{P<:Problem} end
+                        struct Container
+                            constraint::Constraint
+                        end
+                        """)
+                for (filename, source_code) in revised_sources
+                    write(joinpath(package_directory, filename), source_code)
+                end
+                revised_paths = [joinpath(package_directory, filename) for filename in keys(revised_sources)]
+                @yry(files=revised_paths)
+                draws = RedefTwice.Draws{Float64}([1, 2])
+                problem = RedefTwice.Problem{Float64}(draws, RedefTwice.Points{Float64}(draws))
+                @test RedefTwice.count_draws(problem) == 2
+                round = RedefTwice.Round{Float64}(problem, 1)
+                @test RedefTwice.RoundBatch{Float64}(round).round === round
+                # Allow the initial evaluation, one type replay, and one method replay.
+                @test 2 <= RedefTwice.ROUND_EVALUATIONS[] <= 3
+                @test supertype(RedefTwice.Role) === RedefTwice.AbstractRole{RedefTwice.Problem}
+                @test supertype(RedefTwice.ExistingRole) === RedefTwice.AbstractRole{RedefTwice.Problem}
+                @test RedefTwice.role_name(RedefTwice.ExistingRole()) === :existing
+                constraint = RedefTwice.Constraint{typeof(problem)}()
+                @test RedefTwice.Container(constraint).constraint === constraint
+            finally
+                rm_precompile("RedefTwice")
+                pop!(LOAD_PATH)
             end
-            revised_paths = [joinpath(package_directory, filename) for filename in keys(revised_sources)]
-            @yry(files=revised_paths)
-            draws = RedefTwice.Draws{Float64}([1, 2])
-            problem = RedefTwice.Problem{Float64}(draws, RedefTwice.Points{Float64}(draws))
-            @test RedefTwice.count_draws(problem) == 2
-            round = RedefTwice.Round{Float64}(problem, 1)
-            @test RedefTwice.RoundBatch{Float64}(round).round === round
-            # Allow the initial evaluation, one type replay, and one method replay.
-            @test 2 <= RedefTwice.ROUND_EVALUATIONS[] <= 3
-            @test supertype(RedefTwice.Role) === RedefTwice.AbstractRole{RedefTwice.Problem}
-            @test supertype(RedefTwice.ExistingRole) === RedefTwice.AbstractRole{RedefTwice.Problem}
-            @test RedefTwice.role_name(RedefTwice.ExistingRole()) === :existing
-            constraint = RedefTwice.Constraint{typeof(problem)}()
-            @test RedefTwice.Container(constraint).constraint === constraint
-
-            rm_precompile("RedefTwice")
-            pop!(LOAD_PATH)
         end
     end
 
