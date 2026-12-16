@@ -2460,13 +2460,13 @@ end
 
     if Revise.__bpart__[] && do_test("Struct redefined twice in one revision")
         @testset "Struct redefined twice in one revision" begin
-            # An edited struct is evaluated once against a changed field type, and again when an
-            # unedited struct it holds is re-evaluated. Methods and structs added in the same
-            # revision must follow the second definition, not stay on the first.
-            testdir = newtestdir()
-            dn = joinpath(testdir, "RedefTwice", "src")
-            mkpath(dn)
-            files = Dict(
+            # Evaluate the edited struct against its current field types.
+            # Rebuild an unchanged field type and then replace the edited struct again.
+            # Check that new methods and structs use the final type.
+            test_directory = newtestdir()
+            package_directory = joinpath(test_directory, "RedefTwice", "src")
+            mkpath(package_directory)
+            initial_sources = Dict(
                 "RedefTwice.jl" => """
                     module RedefTwice
                     const ROUND_EVALUATIONS = Ref(0)
@@ -2495,14 +2495,14 @@ end
                     struct ExistingRole <: AbstractRole{Problem} end
                     role_name(::ExistingRole) = :existing
                     """)
-            for (name, text) in files
-                write(joinpath(dn, name), text)
+            for (filename, source_code) in initial_sources
+                write(joinpath(package_directory, filename), source_code)
             end
             sleep(mtimedelay)
             @eval using RedefTwice
             sleep(mtimedelay)
             @test RedefTwice.marker() == 1
-            edited = Dict(
+            revised_sources = Dict(
                 "draws.jl" => """
                     abstract type AbstractDraws{T<:Real} end
                     struct Draws{T<:Real} <: AbstractDraws{T}
@@ -2541,11 +2541,11 @@ end
                         constraint::Constraint
                     end
                     """)
-            for (name, text) in edited
-                write(joinpath(dn, name), text)
+            for (filename, source_code) in revised_sources
+                write(joinpath(package_directory, filename), source_code)
             end
-            yry(files=[joinpath(dn, name) for name in keys(edited)])
-            @latestworld
+            revised_paths = [joinpath(package_directory, filename) for filename in keys(revised_sources)]
+            @yry(files=revised_paths)
             draws = RedefTwice.Draws{Float64}([1, 2])
             problem = RedefTwice.Problem{Float64}(draws, RedefTwice.Points{Float64}(draws))
             @test RedefTwice.count_draws(problem) == 2
