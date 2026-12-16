@@ -3583,7 +3583,8 @@ end
         testdir = newtestdir()
         dn = joinpath(testdir, "DupRollback", "src"); mkpath(dn)
         fn = joinpath(dn, "DupRollback.jl")
-        write(fn, "module DupRollback\nanswer() = 1\nend\n")
+        module_source = "module DupRollback\nstruct Unrelated; payload::Int; end\n"
+        write(fn, module_source * "answer() = 1\nend\n")
         sleep(mtimedelay)
         @eval using DupRollback
         sleep(mtimedelay)   # allow watch_file to arm under `watching_files[]`
@@ -3591,26 +3592,27 @@ end
         key = Revise.MethodInfoKey(nothing, first(methods(DupRollback.answer)).sig)
 
         # Remove the later definition.
-        write(fn, "module DupRollback\nanswer() = 1\nanswer() = 2\nend\n")
+        write(fn, module_source * "answer() = 1\nanswer() = 2\nend\n")
         sleep(mtimedelay)
         @test_logs (:warn, r"defined in more than one location") match_mode=:any yry()
         @latestworld
         @test DupRollback.answer() == 2
-        write(fn, "module DupRollback\nanswer() = 1\nend\n")
+        write(fn, module_source * "answer() = 1\nend\n")
         sleep(mtimedelay)
         @yry()
         @test isempty(Revise.queue_errors)
         @test DupRollback.answer() == 1
         @test !haskey(Revise.duplicated_signatures, key)
         @test length(CodeTracking.method_info[key]) == 1
+        @test @lock Revise.types_cache_lock !haskey(Revise.types_cache, DupRollback.Unrelated)
 
         # Remove the first definition.
-        write(fn, "module DupRollback\nanswer() = 1\nanswer() = 2\nend\n")
+        write(fn, module_source * "answer() = 1\nanswer() = 2\nend\n")
         sleep(mtimedelay)
         @test_logs (:warn, r"defined in more than one location") match_mode=:any yry()
         @latestworld
         @test DupRollback.answer() == 2
-        write(fn, "module DupRollback\nanswer() = 2\nend\n")
+        write(fn, module_source * "answer() = 2\nend\n")
         sleep(mtimedelay)
         @yry()
         @test isempty(Revise.queue_errors)

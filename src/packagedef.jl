@@ -1822,23 +1822,30 @@ function find_superseded_types!(replaced_names::AbstractVector{Core.TypeName},
         typ.name in replaced_names || push!(replaced_names, typ.name)
     end
     superseded = Set{GlobalRef}()
+    isempty(replaced_names) && return superseded
+
+    candidate_types = Dict{GlobalRef,DataType}()
+    for pkgdata in values(pkgdatas), inclusion in pkgdata.fileinfos,
+            expression_infos in values(inclusion.mod_exs_infos), definitions in values(expression_infos)
+        definitions === nothing && continue
+        for definition in definitions
+            definition isa TypeInfo || continue
+            binding = GlobalRef(definition.typname.module, definition.typname.name)
+            (binding in reeval_typenames || haskey(candidate_types, binding)) && continue
+            datatype = current_type(binding)
+            datatype isa DataType && (candidate_types[binding] = datatype)
+        end
+    end
+
     grew = true
     while grew
         grew = false
-        for (_, pkgdata) in pkgdatas, fileinfo in pkgdata.fileinfos, (mod, exs_infos) in fileinfo.mod_exs_infos,
-                (_, exinfos) in exs_infos
-            exinfos === nothing && continue
-            for exinfo in exinfos
-                exinfo isa TypeInfo || continue
-                binding = GlobalRef(exinfo.typname.module, exinfo.typname.name)
-                (binding in reeval_typenames || binding in superseded) && continue
-                typ = current_type(binding)
-                typ isa DataType || continue
-                type_depends_on_names(typ, replaced_names) || continue
-                push!(superseded, binding)
-                push!(replaced_names, typ.name)
-                grew = true
-            end
+        for (binding, datatype) in candidate_types
+            binding in superseded && continue
+            type_depends_on_names(datatype, replaced_names) || continue
+            push!(superseded, binding)
+            push!(replaced_names, datatype.name)
+            grew = true
         end
     end
     return superseded
