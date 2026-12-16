@@ -2469,6 +2469,7 @@ end
             files = Dict(
                 "RedefTwice.jl" => """
                     module RedefTwice
+                    const ROUND_EVALUATIONS = Ref(0)
                     include("draws.jl")
                     include("problem.jl")
                     include("solve.jl")
@@ -2523,16 +2524,22 @@ end
                     abstract type AbstractRole{P} end
                     struct ExistingRole <: AbstractRole{Problem} end
                     role_name(::ExistingRole) = :existing
-                    struct Round{T<:Real}
-                        problem::Problem{T}
-                        index::Int
+                    if true
+                        ROUND_EVALUATIONS[] += 1
+                        struct Round{T<:Real}
+                            problem::Problem{T}
+                            index::Int
+                        end
+                        struct RoundBatch{T<:Real}
+                            round::Round{T}
+                        end
+                        count_draws(problem::Problem{T}) where {T<:Real} = length(problem.draws.counts)
                     end
                     struct Role <: AbstractRole{Problem} end
                     struct Constraint{P<:Problem} end
                     struct Container
                         constraint::Constraint
                     end
-                    count_draws(problem::Problem{T}) where {T<:Real} = length(problem.draws.counts)
                     """)
             for (name, text) in edited
                 write(joinpath(dn, name), text)
@@ -2542,7 +2549,10 @@ end
             draws = RedefTwice.Draws{Float64}([1, 2])
             problem = RedefTwice.Problem{Float64}(draws, RedefTwice.Points{Float64}(draws))
             @test RedefTwice.count_draws(problem) == 2
-            @test RedefTwice.Round{Float64}(problem, 1) isa RedefTwice.Round{Float64}
+            round = RedefTwice.Round{Float64}(problem, 1)
+            @test RedefTwice.RoundBatch{Float64}(round).round === round
+            # Allow the initial evaluation, one type replay, and one method replay.
+            @test 2 <= RedefTwice.ROUND_EVALUATIONS[] <= 3
             @test supertype(RedefTwice.Role) === RedefTwice.AbstractRole{RedefTwice.Problem}
             @test supertype(RedefTwice.ExistingRole) === RedefTwice.AbstractRole{RedefTwice.Problem}
             @test RedefTwice.role_name(RedefTwice.ExistingRole()) === :existing

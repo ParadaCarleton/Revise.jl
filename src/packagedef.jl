@@ -1924,8 +1924,12 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
         end
     end
     failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
+    evaluated_type_expressions = IdSet{@NamedTuple{expressions::ExprsInfos, expression::RelocatableExpr}}()
     for (; reeval, mod, exs_infos, rex, pkgdata, file) in reeval_infos
         reeval isa Type || continue
+        type_expression = (; expressions=exs_infos, expression=rex)
+        type_expression in evaluated_type_expressions && continue
+        push!(evaluated_type_expressions, type_expression)
         with_logger(_debug_logger) do
             @debug "ReevalType" _group="Action" time=time() deltainfo=(reeval,mod,rex)
             try
