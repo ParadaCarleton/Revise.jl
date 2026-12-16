@@ -2490,6 +2490,9 @@ end
                     """,
                 "solve.jl" => """
                     marker() = 1
+                    abstract type AbstractRole{P} end
+                    struct ExistingRole <: AbstractRole{Problem} end
+                    role_name(::ExistingRole) = :existing
                     """)
             for (name, text) in files
                 write(joinpath(dn, name), text)
@@ -2517,9 +2520,17 @@ end
                     """,
                 "solve.jl" => """
                     marker() = 1
+                    abstract type AbstractRole{P} end
+                    struct ExistingRole <: AbstractRole{Problem} end
+                    role_name(::ExistingRole) = :existing
                     struct Round{T<:Real}
                         problem::Problem{T}
                         index::Int
+                    end
+                    struct Role <: AbstractRole{Problem} end
+                    struct Constraint{P<:Problem} end
+                    struct Container
+                        constraint::Constraint
                     end
                     count_draws(problem::Problem{T}) where {T<:Real} = length(problem.draws.counts)
                     """)
@@ -2532,6 +2543,11 @@ end
             problem = RedefTwice.Problem{Float64}(draws, RedefTwice.Points{Float64}(draws))
             @test RedefTwice.count_draws(problem) == 2
             @test RedefTwice.Round{Float64}(problem, 1) isa RedefTwice.Round{Float64}
+            @test supertype(RedefTwice.Role) === RedefTwice.AbstractRole{RedefTwice.Problem}
+            @test supertype(RedefTwice.ExistingRole) === RedefTwice.AbstractRole{RedefTwice.Problem}
+            @test RedefTwice.role_name(RedefTwice.ExistingRole()) === :existing
+            constraint = RedefTwice.Constraint{typeof(problem)}()
+            @test RedefTwice.Container(constraint).constraint === constraint
 
             rm_precompile("RedefTwice")
             pop!(LOAD_PATH)

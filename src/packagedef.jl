@@ -1836,9 +1836,7 @@ function find_superseded_types!(replaced_names::Vector{Core.TypeName}, reeval_ty
                 (key in reeval_typenames || key in superseded) && continue
                 typ = current_type(key...)
                 typ isa DataType || continue
-                fields = fieldtypes_cached(typ)
-                fields === nothing && continue
-                any(field -> any(name -> is_with_oldtypename(field, name), replaced_names), fields) || continue
+                type_depends_on_names(typ, replaced_names) || continue
                 push!(superseded, key)
                 push!(replaced_names, typ.name)
                 grew = true
@@ -1872,7 +1870,9 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
     # that fresh type is replaced again here. A method or struct evaluated against the fresh type would
     # keep the superseded one, so its type name joins `replaced_names`. A fresh struct that names a
     # superseded type is re-evaluated too, and supersedes its own fresh type in turn.
+    original_name_count = length(replaced_names)
     superseded_typenames = find_superseded_types!(replaced_names, reeval_typenames, evaluated_world)
+    superseded_names = view(replaced_names, (original_name_count + 1):length(replaced_names))
 
     # N.B. This traverse could become expensive when Revise tracked code becomes large
     # We could optimize this part by preparing a `CodeTracking.ex_info` cache that incorporates
@@ -1890,7 +1890,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                             method = resolve_signature_method(key, evaluated_world)
                             # A new method can retain a replaced type even when its signature also existed at `world`.
                             if method !== nothing && method.primary_world <= world
-                                method in reeval_list || continue
+                                method in reeval_list || any(name -> is_with_oldtypename(key.sig, name), superseded_names) || continue
                             elseif method === nothing || !any(name -> is_with_oldtypename(key.sig, name), replaced_names)
                                 method = resolve_signature_method(key, world)
                                 method !== nothing && method in reeval_list || continue
@@ -1900,7 +1900,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                             typeinfo = exinfo
                             typename_key = (typeinfo.typname.module, typeinfo.typname.name)
                             if typename_key in superseded_typenames
-                                # A fresh struct bound after `world`: read it at the evaluated world.
+                                # Read the selected generation at the evaluated world.
                                 typ = Base.invoke_in_world(evaluated_world, getglobal, typename_key...)
                                 typ isa Type && push!(reeval_infos, ReevalInfo(typ, mod, exs_infos, rex, pkgdata, file))
                                 continue

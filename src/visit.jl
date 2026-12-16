@@ -161,3 +161,17 @@ function is_with_oldtypename(@nospecialize(typlike), oldtypename::Core.TypeName)
     end
     return false
 end
+
+"""
+Check the supertype, parameter bounds, and fields for a superseded type name.
+"""
+function type_depends_on_names(datatype::DataType, type_names::AbstractVector{Core.TypeName})
+    parent_type = supertype(datatype)
+    field_types = fieldtypes_cached(datatype)
+    for type_name in type_names
+        is_with_oldtypename(parent_type, type_name) && return true
+        any(parameter -> is_with_oldtypename(parameter, type_name), datatype.parameters) && return true
+        field_types !== nothing && any(field_type -> is_with_oldtypename(field_type, type_name), field_types) && return true
+    end
+    return false
+end
