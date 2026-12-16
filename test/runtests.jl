@@ -2550,6 +2550,8 @@ end
                 draws = RedefTwice.Draws{Float64}([1, 2])
                 problem = RedefTwice.Problem{Float64}(draws, RedefTwice.Points{Float64}(draws))
                 @test RedefTwice.count_draws(problem) == 2
+                @test length(methods(RedefTwice.count_draws)) == 1
+                @test isempty(Revise.queue_errors)
                 round = RedefTwice.Round{Float64}(problem, 1)
                 @test RedefTwice.RoundBatch{Float64}(round).round === round
                 # Allow the initial evaluation, one type replay, and one method replay.
