@@ -1807,6 +1807,48 @@ struct ReevalInfo
 end
 
 """
+    find_superseded_types!(replaced_names, reeval_typenames, evaluated_world) -> Set{Tuple{Module,Symbol}}
+
+Add to `replaced_names` the type name of each binding in `reeval_typenames` whose value at `evaluated_world` is a fresh type that
+`redefine_bindings!` replaces. Return the `(module, name)` of the fresh structs to re-evaluate because a field type names
+a superseded type, found transitively; a re-evaluated struct adds its own fresh type name to `replaced_names`.
+"""
+function find_superseded_types!(replaced_names::Vector{Core.TypeName}, reeval_typenames::Set{Tuple{Module,Symbol}}, evaluated_world::UInt)
+    # The type a binding holds now, when it is not the type the revision queued for re-evaluation.
+    current_type(modname, name) = Base.invoke_in_world(evaluated_world, isdefinedglobal, modname, name) ?
+        Base.unwrap_unionall(Base.invoke_in_world(evaluated_world, getglobal, modname, name)) : nothing
+    for (modname, name) in reeval_typenames
+        typ = current_type(modname, name)
+        typ isa DataType && typ.name.module === modname && typ.name.name === name || continue
+        # A type already in `replaced_names` is the queued one; a different name means a fresh type.
+        typ.name in replaced_names || push!(replaced_names, typ.name)
+    end
+    superseded = Set{Tuple{Module,Symbol}}()
+    grew = true
+    while grew
+        grew = false
+        for (_, pkgdata) in pkgdatas, fileinfo in pkgdata.fileinfos, (mod, exs_infos) in fileinfo.mod_exs_infos,
+                (_, exinfos) in exs_infos
+            exinfos === nothing && continue
+            for exinfo in exinfos
+                exinfo isa TypeInfo || continue
+                key = (exinfo.typname.module, exinfo.typname.name)
+                (key in reeval_typenames || key in superseded) && continue
+                typ = current_type(key...)
+                typ isa DataType || continue
+                fields = fieldtypes_cached(typ)
+                fields === nothing && continue
+                any(field -> any(name -> is_with_oldtypename(field, name), replaced_names), fields) || continue
+                push!(superseded, key)
+                push!(replaced_names, typ.name)
+                grew = true
+            end
+        end
+    end
+    return superseded
+end
+
+"""
 Reevaluate the methods and types selected in `reeval_list` at `world`.
 Reevaluate fresh methods with an obsolete type from `handled_types` in their signatures.
 """
@@ -1825,6 +1867,12 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
         dt = Base.unwrap_unionall(reeval)
         dt isa DataType && push!(reeval_typenames, (dt.name.module, dt.name.name))
     end
+    # Types evaluated earlier in this revision that the re-evaluations below supersede. A type in
+    # `reeval_list` is bound at `world`; an edited definition of it may have been evaluated since, and
+    # that fresh type is replaced again here. A method or struct evaluated against the fresh type would
+    # keep the superseded one, so its type name joins `replaced_names`. A fresh struct that names a
+    # superseded type is re-evaluated too, and supersedes its own fresh type in turn.
+    superseded_typenames = find_superseded_types!(replaced_names, reeval_typenames, evaluated_world)
 
     # N.B. This traverse could become expensive when Revise tracked code becomes large
     # We could optimize this part by preparing a `CodeTracking.ex_info` cache that incorporates
@@ -1850,7 +1898,14 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                             push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
                         else exinfo::TypeInfo
                             typeinfo = exinfo
-                            (typeinfo.typname.module, typeinfo.typname.name) in reeval_typenames || continue
+                            typename_key = (typeinfo.typname.module, typeinfo.typname.name)
+                            if typename_key in superseded_typenames
+                                # A fresh struct bound after `world`: read it at the evaluated world.
+                                typ = Base.invoke_in_world(evaluated_world, getglobal, typename_key...)
+                                typ isa Type && push!(reeval_infos, ReevalInfo(typ, mod, exs_infos, rex, pkgdata, file))
+                                continue
+                            end
+                            typename_key in reeval_typenames || continue
                             if Base.invoke_in_world(world, isdefinedglobal, typeinfo.typname.module, typeinfo.typname.name)
                                 typ = Base.invoke_in_world(world, getglobal, typeinfo.typname.module, typeinfo.typname.name)
                                 if typ isa Type && typ in reeval_list

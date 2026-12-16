@@ -2458,6 +2458,86 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("Struct redefined twice in one revision")
+        @testset "Struct redefined twice in one revision" begin
+            # An edited struct is evaluated once against a changed field type, and again when an
+            # unedited struct it holds is re-evaluated. Methods and structs added in the same
+            # revision must follow the second definition, not stay on the first.
+            testdir = newtestdir()
+            dn = joinpath(testdir, "RedefTwice", "src")
+            mkpath(dn)
+            files = Dict(
+                "RedefTwice.jl" => """
+                    module RedefTwice
+                    include("draws.jl")
+                    include("problem.jl")
+                    include("solve.jl")
+                    end
+                    """,
+                "draws.jl" => """
+                    struct Draws{T<:Real}
+                        counts::Vector{Int}
+                    end
+                    struct Points{T<:Real}
+                        draws::Draws{T}
+                    end
+                    """,
+                "problem.jl" => """
+                    struct Problem{T<:Real}
+                        draws::Draws{T}
+                        points::Points{T}
+                    end
+                    """,
+                "solve.jl" => """
+                    marker() = 1
+                    """)
+            for (name, text) in files
+                write(joinpath(dn, name), text)
+            end
+            sleep(mtimedelay)
+            @eval using RedefTwice
+            sleep(mtimedelay)
+            @test RedefTwice.marker() == 1
+            edited = Dict(
+                "draws.jl" => """
+                    abstract type AbstractDraws{T<:Real} end
+                    struct Draws{T<:Real} <: AbstractDraws{T}
+                        counts::Vector{Int}
+                    end
+                    struct Points{T<:Real}
+                        draws::Draws{T}
+                    end
+                    """,
+                "problem.jl" => """
+                    abstract type AbstractProblem{T<:Real} end
+                    struct Problem{T<:Real} <: AbstractProblem{T}
+                        draws::Draws{T}
+                        points::Points{T}
+                    end
+                    """,
+                "solve.jl" => """
+                    marker() = 1
+                    struct Round{T<:Real}
+                        problem::Problem{T}
+                        index::Int
+                    end
+                    count_draws(problem::Problem{T}) where {T<:Real} = length(problem.draws.counts)
+                    """)
+            for (name, text) in edited
+                write(joinpath(dn, name), text)
+            end
+            yry(files=[joinpath(dn, name) for name in keys(edited)])
+            @latestworld
+            draws = RedefTwice.Draws{Float64}([1, 2])
+            problem = RedefTwice.Problem{Float64}(draws, RedefTwice.Points{Float64}(draws))
+            @test RedefTwice.count_draws(problem) == 2
+            @test RedefTwice.Round{Float64}(problem, 1) isa RedefTwice.Round{Float64}
+
+            rm_precompile("RedefTwice")
+            pop!(LOAD_PATH)
+        end
+    end
+
     do_test("doc expr signature") && @testset "Docstring attached to signatures" begin
         md = Revise.ModuleExprsInfos(Main)
         parse_source!(md, """
