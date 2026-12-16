@@ -103,6 +103,8 @@ Revise.remove_callback
 ```@docs
 Revise.revise_file_now
 Revise.redefine_bindings!
+Revise.find_superseded_types!
+Revise.type_depends_on_names
 Revise.resolve_signature_method
 Revise.clear_method_tracking!
 Revise.try_parse_from_cache!
