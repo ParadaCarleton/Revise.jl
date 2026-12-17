@@ -4996,7 +4996,7 @@ end
         world = Base.get_world_counter()
         @test Revise.reeval_dependent_assignments!(revision_errors, view(parsed_revisions, :),
             Set{Type}(), world, world, Revise.AbstractWorker[]) === revision_errors
-        @test hasmethod(Revise.show_live!, Tuple{Revise.RevisionEntry,OrderedSet{Tuple{Module,Revise.RelocatableExpr}}})
+        @test hasmethod(Revise.show_live!, Tuple{Revise.RevisionEntry,OrderedSet{Revise.DroppedExpression}})
         pass = Revise.RevisionPass(; revision_errors, reeval_list=Base.IdSet{Union{Method,Type}}(),
             handled_types=Base.IdSet{Type}(), world, predictions=Revise.TypePredictions(), throw=false)
         @test Revise.evaluate_worklist!(pass) === nothing

@@ -2044,6 +2044,8 @@ function RevisionEntry(pkgdata::PkgData, file::AbstractString, idx::Int, mod_exs
     return RevisionEntry(pkgdata, String(file), idx, mod_exs_infos, included, pending, 0, nothing, nothing)
 end
 
+const DroppedExpression = @NamedTuple{mod::Module, rex::RelocatableExpr}
+
 """
 Store the files to evaluate in order and the state from the deletion stage.
 """
@@ -2057,7 +2059,7 @@ Base.@kwdef mutable struct RevisionPass
     const throw::Bool
     round::Int = 0
     interrupt::Bool = false
-    const dropped::Set{Tuple{Module,RelocatableExpr}} = Set{Tuple{Module,RelocatableExpr}}()
+    const dropped::Set{DroppedExpression} = Set{DroppedExpression}()
 end
 
 # Re-evaluation of global assignments whose source reads a global that a revision
@@ -2223,7 +2225,7 @@ end
                     interrupted && pass !== nothing && (pass.interrupt = true)
                     # The retry of a waiting line evaluates it again and reports its error.
                     if pass === nothing || interrupted || !is_waiting(pass, mod, rex)
-                        pass === nothing || push!(pass.dropped, (mod, rex))
+                        pass === nothing || push!(pass.dropped, (; mod, rex))
                         push!(revision_errors, (pkgdata, file))
                         queue_errors[(pkgdata, file)] = (err, bt)
                         push!(failures, (err, bt))
@@ -2729,14 +2731,14 @@ Show the steps that follow evaluation the live source of an unfinished file: the
 that ran, and the unchanged ones that still wait. They would otherwise read the old source,
 which puts a replaced struct or constant back.
 """
-function show_live!(entry::RevisionEntry, dropped::AbstractSet{Tuple{Module,RelocatableExpr}})
+function show_live!(entry::RevisionEntry, dropped::AbstractSet{DroppedExpression})
     stored = fileinfo(entry.pkgdata, entry.idx)
     live = ModuleExprsInfos()
     for (mod, exs_infos) in entry.mod_exs_infos
         waiting = Set(get(entry.pending, mod, RelocatableExpr[]))
         known = get(stored.mod_exs_infos, mod, empty_exs_infos)
         live[mod] = ExprsInfos(rex => get(known, rex, infos) for (rex, infos) in exs_infos
-                               if haskey(known, rex) || !(rex in waiting || (mod, rex) in dropped))
+                               if haskey(known, rex) || !(rex in waiting || (; mod, rex) in dropped))
     end
     entry.pkgdata.fileinfos[entry.idx] = FileInfo(live, stored)
     return nothing
