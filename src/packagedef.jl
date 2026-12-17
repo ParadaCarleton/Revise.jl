@@ -2018,16 +2018,13 @@ function fresh_expressions(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any
     return fresh
 end
 
-# One file of a revision pass, with its pending parse. `included` marks a file whose
-# stored record is being replaced wholesale because an expression evaluated in this
-# pass `include`s it (a first-time file, or one whose record could not be trusted);
-# every expression of such a file is evaluated (`:eval`), whatever the package's
-# revision mode.
-#
-# `pending` holds, per module, the expressions not yet evaluated successfully, in
-# source order; a module is dropped once all of its expressions succeed. `round` is
-# the last round of `evaluate_worklist!` that attempted the entry (0 if none), and
-# `err` and `bt` describe the most recent failure.
+"""
+Store the pending parse and evaluation state of one file.
+
+Use `:eval` mode for newly included files and files whose previous record is unreliable.
+Keep pending expressions in source order within each module.
+Record the round of the most recent attempt and its error, if any.
+"""
 mutable struct RevisionEntry
     const pkgdata::PkgData
     const file::String
@@ -2047,23 +2044,21 @@ function RevisionEntry(pkgdata::PkgData, file::AbstractString, idx::Int, mod_exs
     return RevisionEntry(pkgdata, String(file), idx, mod_exs_infos, included, pending, 0, nothing, nothing)
 end
 
-# The evaluation stage of `_revise`: the files to evaluate, in order, and the
-# state the deletion stage built.
-mutable struct RevisionPass
-    const worklist::Vector{RevisionEntry}
+"""
+Store the files to evaluate in order and the state from the deletion stage.
+"""
+Base.@kwdef mutable struct RevisionPass
+    const worklist::Vector{RevisionEntry} = RevisionEntry[]
     const revision_errors::Vector{Tuple{PkgData,String}}
     const reeval_list::IdSet{Union{Method,Type}}
     const handled_types::IdSet{Type}
     const world::UInt
     const predictions::TypePredictions
     const throw::Bool
-    round::Int
-    interrupt::Bool
-    const dropped::Set{Tuple{Module,RelocatableExpr}}   # lines that ran, then failed to re-evaluate
+    round::Int = 0
+    interrupt::Bool = false
+    const dropped::Set{Tuple{Module,RelocatableExpr}} = Set{Tuple{Module,RelocatableExpr}}()
 end
-RevisionPass(revision_errors, reeval_list, handled_types, world, predictions, throw) =
-    RevisionPass(RevisionEntry[], revision_errors, reeval_list, handled_types, world, predictions, throw, 0, false,
-        Set{Tuple{Module,RelocatableExpr}}())
 
 # Re-evaluation of global assignments whose source reads a global that a revision
 # changed, such as `const N = length(fieldnames(T))` after `T` gains a field, or
@@ -2723,7 +2718,7 @@ Show the steps that follow evaluation the live source of an unfinished file: the
 that ran, and the unchanged ones that still wait. They would otherwise read the old source,
 which puts a replaced struct or constant back.
 """
-function show_live!(entry::RevisionEntry, dropped::Set{Tuple{Module,RelocatableExpr}})
+function show_live!(entry::RevisionEntry, dropped::AbstractSet{Tuple{Module,RelocatableExpr}})
     stored = fileinfo(entry.pkgdata, entry.idx)
     live = ModuleExprsInfos()
     for (mod, exs_infos) in entry.mod_exs_infos
@@ -2984,7 +2979,7 @@ function _revise(; throw::Bool=false)
         end
 
         # Do the evaluation
-        pass = RevisionPass(revision_errors, reeval_list, handled_types, world, predictions, throw)
+        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end

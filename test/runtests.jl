@@ -4807,14 +4807,14 @@ end
                 Revise.revise(; throw)
                 @test isempty(Revise.queue_errors)
                 package = Base.invokelatest(getglobal, Main, Symbol(name))
-                value(field) = Base.invokelatest(getglobal, package, field)
-                @test value(:TIMED)[] === value(:DEFAULT)
-                @test value(:TIMED_BUILT)[] === value(:BUILT)
-                @test value(:COPIED) === value(:DEFAULT)
-                @test value(:REPLACED).points === Int32(4)
-                @test value(:SECOND) === Val(2)
+                get_binding(name::Symbol) = Base.invokelatest(getglobal, package, name)
+                @test get_binding(:TIMED)[] === get_binding(:DEFAULT)
+                @test get_binding(:TIMED_BUILT)[] === get_binding(:BUILT)
+                @test get_binding(:COPIED) === get_binding(:DEFAULT)
+                @test get_binding(:REPLACED).points === Int32(4)
+                @test get_binding(:SECOND) === Val(2)
                 @test !Base.invokelatest(isdefinedglobal, package, :REMOVED)
-                @test Base.invokelatest(value(:sweeps), value(:TIMED)) === Int32(1)
+                @test Base.invokelatest(get_binding(:sweeps), get_binding(:TIMED)) === Int32(1)
             finally
                 rm_precompile("StaleConstRead$(Int(throw))")
                 pop!(LOAD_PATH)
@@ -4951,6 +4951,7 @@ end
         world = Base.get_world_counter()
         @test Revise.reeval_dependent_assignments!(revision_errors, view(parsed_revisions, :),
             Set{Type}(), world, world, Revise.AbstractWorker[]) === revision_errors
+        @test hasmethod(Revise.show_live!, Tuple{Revise.RevisionEntry,OrderedSet{Tuple{Module,Revise.RelocatableExpr}}})
     end
 
     if Revise.__bpart__[] && do_test("derived methods, wrapped and duplicated")
