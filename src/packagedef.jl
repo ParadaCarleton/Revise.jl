@@ -1106,8 +1106,9 @@ function handle_type_deletion!(
     with_logger(_debug_logger) do
         old_list = copy(reeval_list)
         oldtype = Base.invoke_in_world(world, getglobal, oldtypename.module, oldtypename.name)::Type
-        alltypes = all_named_types(world) # snapshot the old type universe at the revision world
-        record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, alltypes)
+        # Snapshot the old type universe and the external method tables at the revision world.
+        (; types, external_tables) = named_types_and_tables(world)
+        record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, types, external_tables)
         diff = setdiff(reeval_list, old_list)
         @debug "DeleteType" _group="Action" time=time() deltainfo=(oldtype,diff)
     end
@@ -1116,7 +1117,7 @@ end
 
 function record_invalidations_for_type_deletion!(
         @nospecialize(oldtype::Type), reeval_list::IdSet{Union{Method,Type}}, handled_types::IdSet{Type},
-        alltypes::Base.IdSet{Type}
+        alltypes::Base.IdSet{Type}, external_tables::Base.IdSet{Core.MethodTable}
     )
     push!(handled_types, oldtype)
 
@@ -1131,7 +1132,7 @@ function record_invalidations_for_type_deletion!(
     @assert oldtypename.wrapper === oldtype "expected the canonical binding of $(oldtypename), got $(oldtype)"
 
     # Find all methods restricted to `oldtype`
-    meths = old_methods_with(oldtypename)
+    meths = old_methods_with(oldtypename, external_tables)
     meths !== nothing && union!(reeval_list, meths)
 
     # Find all types using `oldtype`
@@ -1152,13 +1153,13 @@ function record_invalidations_for_type_deletion!(
     for oldsubtype in oldsubtypes
         oldsubtype in handled_types && continue
         push!(reeval_list, oldsubtype)
-        record_invalidations_for_type_deletion!(oldsubtype, reeval_list, handled_types, alltypes)
+        record_invalidations_for_type_deletion!(oldsubtype, reeval_list, handled_types, alltypes, external_tables)
     end
 
     # `related_types` will also be recursively redefined, so we need to invalidate methods/types related to them as well
     related_types !== nothing && for related_type in related_types
         related_type in handled_types && continue
-        record_invalidations_for_type_deletion!(related_type, reeval_list, handled_types, alltypes)
+        record_invalidations_for_type_deletion!(related_type, reeval_list, handled_types, alltypes, external_tables)
     end
 end
 

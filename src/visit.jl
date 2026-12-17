@@ -1,30 +1,31 @@
-#     old_methods_with(oldtypename::Core.TypeName) -> Union{Nothing, Set{Method}}
-#
-# Find all methods whose signature references `oldtypename`.
-#
-# When a type is redefined, methods that reference the old type in their signature
-# need to be re-evaluated. This function traverses the global method table and
-# collects all methods that have `oldtypename` in any of their signature parameters.
-#
-# For example, if `OldType` is being redefined and there exists a method
-# `foo(x::OldType)`, that method will be included in the returned set.
-#
-# See also [`old_types_with`](@ref).
-function old_methods_with(oldtypename::Core.TypeName)
-    meths = Ref{Union{Nothing,Set{Method}}}(nothing)
-    methodtable = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
-    Base.visit(methodtable) do method
-        # Walk the whole signature, `where` binders included: the old type may only
-        # appear in a static parameter's bound (`f(::P) where {P<:OldType}`), which
-        # `Base.unwrap_unionall` does not expose on every Julia version.
-        if is_with_oldtypename(method.sig, oldtypename)
-            if meths[] === nothing
-                meths[] = Set{Method}()
-            end
-            push!(meths[]::Set{Method}, method)
+"""
+    old_methods_with(oldtypename::Core.TypeName, external_tables) -> Union{Nothing, Set{Method}}
+
+Find all methods whose signature references `oldtypename`.
+
+When a type is redefined, methods that reference the old type in their signature
+need to be re-evaluated. This function traverses the global method table and each of
+the `external_tables`, and collects all methods that have `oldtypename` in any of
+their signature parameters.
+
+For example, if `OldType` is being redefined and there exists a method
+`foo(x::OldType)`, that method will be included in the returned set. So will an
+overlay method `Base.Experimental.@overlay table foo(x::OldType)`.
+
+See also `old_types_with`.
+"""
+function old_methods_with(oldtypename::Core.TypeName, external_tables::Base.IdSet{Core.MethodTable})
+    meths = Set{Method}()
+    globaltable = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
+    for methodtable in Iterators.flatten(((globaltable,), external_tables))
+        Base.visit(methodtable) do method
+            # Walk the whole signature, `where` binders included: the old type may only
+            # appear in a static parameter's bound (`f(::P) where {P<:OldType}`), which
+            # `Base.unwrap_unionall` does not expose on every Julia version.
+            is_with_oldtypename(method.sig, oldtypename) && push!(meths, method)
         end
     end
-    return meths[]
+    return isempty(meths) ? nothing : meths
 end
 
 # Every type reachable as `subtypes(Any)` recursively is the
@@ -33,8 +34,17 @@ end
 # type: `subtypes(T)` rescans every loaded module's names on each call, so the
 # recursive walk costs one full system-wide name scan per abstract parent
 # (O(#abstract-types × #names)), whereas one binding sweep is O(#names).
-function all_named_types(world::UInt=Base.get_world_counter())
+all_named_types(world::UInt=Base.get_world_counter()) = named_types_and_tables(world).types
+
+"""
+    named_types_and_tables(world::UInt) -> (; types, external_tables)
+
+Find the types of `all_named_types`, and the external method tables (`Base.Experimental.@MethodTable`)
+bound to any name in any loaded module. One sweep finds both, because the sweep is slow.
+"""
+function named_types_and_tables(world::UInt)
     types = Base.IdSet{Type}()
+    external_tables = Base.IdSet{Core.MethodTable}()
     seen = Base.IdSet{Module}()
     work = Base.loaded_modules_array()
     while !isempty(work)
@@ -59,10 +69,14 @@ function all_named_types(world::UInt=Base.get_world_counter())
                 end
             elseif t isa Module && nameof(t) === s && parentmodule(t) === m && t !== m && t !== Base
                 push!(work, t)
+            elseif t isa Core.MethodTable
+                push!(external_tables, t)
             end
         end
     end
-    return types
+    # `Core` binds the global method table, which `old_methods_with` visits on its own.
+    @static isdefinedglobal(Core, :methodtable) && delete!(external_tables, Core.methodtable)
+    return (; types, external_tables)
 end
 
 # TODO Use fixed sized FIFO cache?

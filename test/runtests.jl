@@ -2458,6 +2458,55 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("Struct redefinition with overlay methods")
+        @testset "Struct redefinition with overlay methods" begin
+            # An overlay method lives in an external method table. When a struct in its
+            # signature changes, Revise must re-evaluate the overlay as it does the ordinary
+            # method. Without this, the overlay keeps the old struct and never matches again.
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "RedefOverlay", "src")
+                mkpath(package_directory)
+                source(fields::String) = """
+                    module RedefOverlay
+                    Base.Experimental.@MethodTable(method_table)
+                    struct Costs{T}
+                        $fields
+                    end
+                    struct Settings{T}
+                        costs::Costs{T}
+                    end
+                    direct(::Costs) = :ordinary
+                    Base.Experimental.@overlay method_table direct(::Costs) = :overlay
+                    nested(::Settings{T}, ::T) where {T<:Real} = :ordinary
+                    Base.Experimental.@overlay method_table nested(::Settings{T}, ::T) where {T<:Real} = :overlay
+                    unrelated(::Int) = :ordinary
+                    Base.Experimental.@overlay method_table unrelated(::Int) = :overlay
+                    end
+                    """
+                filename = joinpath(package_directory, "RedefOverlay.jl")
+                write(filename, source("base::T"))
+                sleep(mtimedelay)
+                @eval using RedefOverlay
+                sleep(mtimedelay)
+                overlay_matches(f::Function)::Int = length(Base._methods_by_ftype(
+                    only(methods(f)).sig, RedefOverlay.method_table, -1, Base.get_world_counter()))
+                operations = (RedefOverlay.direct, RedefOverlay.nested, RedefOverlay.unrelated)
+                @test all(==(1), map(overlay_matches, operations))
+                # Add a field, remove it, and add it again.
+                for fields in ("base::T; share::T", "base::T", "base::T; share::T")
+                    write(filename, source(fields))
+                    @yry()
+                    @test fieldcount(@invokelatest(RedefOverlay.Costs)) == count("::", fields)
+                    @test all(==(1), map(overlay_matches, operations))
+                end
+            finally
+                rm_precompile("RedefOverlay")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("Struct redefined twice in one revision")
         @testset "Struct redefined twice in one revision" begin
             # Evaluate the edited struct against its current field types.
