@@ -6,6 +6,13 @@ let binding = GlobalRef(@__MODULE__, :closure_binding_test)
     @test Revise.refers_to(Expr(:call, identity, binding), Base.IdSet{GlobalRef}([binding]))
 end
 
+ordinary_builder() = part -> part
+let ordinary_method = only(methods(ordinary_builder)), closure_method = only(methods(ordinary_builder()))
+    @test isnothing(Revise.closure_binding(ordinary_method))
+    @test Revise.closure_binding(closure_method) isa GlobalRef
+    @test isempty(Revise.closures_to_rebuild(Base.IdSet{Method}([ordinary_method]), Base.get_world_counter()))
+end
+
 function record_invalidations_for_type_deletion(@nospecialize(oldtype::Type))
     reeval_list = IdSet{Union{Method,Type}}()
     handled_types = IdSet{Type}()

@@ -25,15 +25,21 @@ function old_methods_with(oldtypename::Core.TypeName, external_tables::AbstractS
     return isempty(matching_methods) ? nothing : matching_methods
 end
 
-# The compiler names the function types of closures, anonymous functions and keyword bodies with a `#`.
-is_compiler_named(typename::Core.TypeName) = startswith(String(typename.name), '#')
+"""
+Check whether a symbol has a compiler-generated counter.
+Named generic functions also have a `#` prefix on their type names.
+"""
+function is_compiler_named(name::Symbol)
+    spelling = String(name)
+    return startswith(spelling, '#') && last(gensym_base(spelling))
+end
 
 """
 Return the binding of the compiler-named function type that `method` belongs to, or `nothing`.
 """
 function closure_binding(method::Method)
     ftype = Base.unwrap_unionall((Base.unwrap_unionall(method.sig)::DataType).parameters[1])
-    ftype isa DataType && is_compiler_named(ftype.name) || return nothing
+    ftype isa DataType && ftype <: Function && is_compiler_named(ftype.name.name) || return nothing
     return GlobalRef(ftype.name.module, ftype.name.name)
 end
 
@@ -66,9 +72,9 @@ function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}}, wor
     others = @NamedTuple{binding::GlobalRef, method::Method}[]
     for mod in Set(binding.mod for binding in rebuilt),
             name in Base.invoke_in_world(world, Base.unsorted_names, mod; all=true)
-        startswith(String(name), '#') && Base.invoke_in_world(world, isdefinedglobal, mod, name) || continue
+        is_compiler_named(name) && Base.invoke_in_world(world, isdefinedglobal, mod, name) || continue
         ftype = Base.invoke_in_world(world, getglobal, mod, name)
-        ftype isa Type || continue
+        ftype isa Type && ftype <: Function || continue
         for match in something(Base._methods_by_ftype(Tuple{ftype,Vararg{Any}}, -1, world), ())
             push!(others, (; binding=GlobalRef(mod, name), method=(match::Core.MethodMatch).method))
         end
