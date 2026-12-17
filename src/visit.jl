@@ -1,11 +1,12 @@
 """
-    old_methods_with(oldtypename::Core.TypeName, external_tables) -> Union{Nothing, Set{Method}}
+    old_methods_with(oldtypename::Core.TypeName, external_tables, world::UInt) -> Union{Nothing, Set{Method}}
 
 Find methods with `oldtypename` in a signature or parameter bound.
 Search the global method table and the supplied external tables.
+Include external methods active at `world`.
 Return `nothing` if the search finds zero matching methods.
 """
-function old_methods_with(oldtypename::Core.TypeName, external_tables::AbstractSet{Core.MethodTable})
+function old_methods_with(oldtypename::Core.TypeName, external_tables::AbstractSet{Core.MethodTable}, world::UInt)
     matching_methods = Set{Method}()
     global_table = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
     for method_table in Iterators.flatten(((global_table,), external_tables))
@@ -13,7 +14,12 @@ function old_methods_with(oldtypename::Core.TypeName, external_tables::AbstractS
             # Walk the whole signature, `where` binders included: the old type may only
             # appear in a static parameter's bound (`f(::P) where {P<:OldType}`), which
             # `Base.unwrap_unionall` does not expose on every Julia version.
-            is_with_oldtypename(method.sig, oldtypename) && push!(matching_methods, method)
+            is_with_oldtypename(method.sig, oldtypename) || return
+            if method_table !== global_table
+                key = MethodInfoKey(method_table, method.sig)
+                resolve_signature_method(key, world) === method || return
+            end
+            push!(matching_methods, method)
         end
     end
     return isempty(matching_methods) ? nothing : matching_methods

@@ -5,8 +5,9 @@ using Revise, Test
 function record_invalidations_for_type_deletion(@nospecialize(oldtype::Type))
     reeval_list = IdSet{Union{Method,Type}}()
     handled_types = IdSet{Type}()
-    (; types, external_tables) = Revise.named_types_and_tables(Base.get_world_counter())
-    Revise.record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, types, Set(external_tables))
+    world = Base.get_world_counter()
+    (; types, external_tables) = Revise.named_types_and_tables(world)
+    Revise.record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, types, Set(external_tables); world)
     return reeval_list
 end
 
@@ -123,6 +124,24 @@ let oldtype = TestVisitInner5
     let m = only(methods(func_test_visit5, (TestVisit5,)))
         @test m in reeval_list
     end
+end
+
+abstract type OverlayHistoryTarget end
+function overlay_history end
+Base.Experimental.@MethodTable(overlay_history_table)
+Base.Experimental.@overlay overlay_history_table overlay_history(::OverlayHistoryTarget) = :initial
+
+let
+    definition_world = Base.get_world_counter()
+    signature = Tuple{typeof(overlay_history),OverlayHistoryTarget}
+    overlay_method = only(Base._methods_by_ftype(signature, overlay_history_table, -1, definition_world)).method
+    external_tables = Set((overlay_history_table,))
+    Base.delete_method(overlay_method)
+
+    previous_methods = Revise.old_methods_with(OverlayHistoryTarget.name, external_tables, definition_world)
+    @test previous_methods !== nothing && overlay_method in previous_methods
+    current_methods = Revise.old_methods_with(OverlayHistoryTarget.name, external_tables, Base.get_world_counter())
+    @test current_methods === nothing || overlay_method ∉ current_methods
 end
 
 end # test_visit
