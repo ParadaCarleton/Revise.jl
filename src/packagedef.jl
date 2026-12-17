@@ -2766,15 +2766,17 @@ function restore!(entry::RevisionEntry, old::FileInfo)
 end
 
 """
-Evaluate the worklist and record the finished files. Keep the unfinished files in the worklist,
-showing their live source. Return the stored record that each of them had before.
+Evaluate the worklist and record finished files.
+Return `nothing` if every file finished.
+Expose live source for unfinished files and return their previous records.
 """
-function evaluate_worklist!(pass::RevisionPass)::Dict{RevisionEntry,FileInfo}
+function evaluate_worklist!(pass::RevisionPass)::Union{Nothing,Dict{RevisionEntry,FileInfo}}
     evaluate_rounds!(pass)
     for entry in pass.worklist
         isempty(entry.pending) && record_entry!(pass, entry)
     end
     filter!(entry -> !isempty(entry.pending), pass.worklist)
+    isempty(pass.worklist) && return nothing
     stored = Dict(entry => fileinfo(entry.pkgdata, entry.idx) for entry in pass.worklist)
     foreach(entry -> show_live!(entry, pass.dropped), pass.worklist)
     return stored
@@ -2813,7 +2815,9 @@ function finish_worklist!(pass::RevisionPass, stored::AbstractDict{RevisionEntry
         retry && __bpart__[] && reeval_dependent_assignments!(pass.revision_errors, parsed, pass.handled_types,
             before, Base.get_world_counter(), worker_ps; pass, fresh)
     end
-    foreach(((entry, old),) -> restore!(entry, old), collect(stored))
+    for (entry, old) in stored
+        restore!(entry, old)
+    end
     foreach(entry -> record_entry!(pass, entry), pass.worklist)
     for entry in pass.worklist
         (isempty(entry.pending) || entry.err === nothing) && continue
@@ -3028,7 +3032,7 @@ function _revise(; throw::Bool=false)
         # Assignments whose unchanged source reads a struct or constant redefined above.
         __bpart__[] && !isempty(finished) &&
             reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps; pass)
-        finish_worklist!(pass, stored, evaluated_world, parsed, worker_ps)
+        stored === nothing || finish_worklist!(pass, stored, evaluated_world, parsed, worker_ps)
         interrupt |= pass.interrupt
 
         # Error handling
