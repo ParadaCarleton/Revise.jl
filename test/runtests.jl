@@ -2480,6 +2480,8 @@ end
                     Base.Experimental.@overlay method_table direct(::Costs) = :overlay
                     nested(::Settings{T}, ::T) where {T<:Real} = :ordinary
                     Base.Experimental.@overlay method_table nested(::Settings{T}, ::T) where {T<:Real} = :overlay
+                    function overlay_only end
+                    Base.Experimental.@overlay method_table overlay_only(::Costs) = :overlay
                     unrelated(::Int) = :ordinary
                     Base.Experimental.@overlay method_table unrelated(::Int) = :overlay
                     end
@@ -2489,16 +2491,26 @@ end
                 sleep(mtimedelay)
                 @eval using RedefOverlay
                 sleep(mtimedelay)
-                overlay_matches(f::Function)::Int = length(Base._methods_by_ftype(
-                    only(methods(f)).sig, RedefOverlay.method_table, -1, Base.get_world_counter()))
-                operations = (RedefOverlay.direct, RedefOverlay.nested, RedefOverlay.unrelated)
-                @test all(==(1), map(overlay_matches, operations))
+                overlay_matches(signature::Type) = something(Base._methods_by_ftype(
+                    signature, RedefOverlay.method_table, -1, Base.get_world_counter()), ())
+                dependent_signatures() = (
+                    only(methods(RedefOverlay.direct)).sig,
+                    only(methods(RedefOverlay.nested)).sig,
+                    Tuple{typeof(RedefOverlay.overlay_only), RedefOverlay.Costs},
+                )
+                unrelated_signature = only(methods(RedefOverlay.unrelated)).sig
+                unrelated_overlay = only(overlay_matches(unrelated_signature)).method
+                @test all(signature -> isone(length(overlay_matches(signature))), dependent_signatures())
                 # Add a field, remove it, and add it again.
                 for fields in ("base::T; share::T", "base::T", "base::T; share::T")
+                    previous_signatures = dependent_signatures()
                     write(filename, source(fields))
                     @yry()
                     @test fieldcount(@invokelatest(RedefOverlay.Costs)) == count("::", fields)
-                    @test all(==(1), map(overlay_matches, operations))
+                    @test all(signature -> isone(length(overlay_matches(signature))), dependent_signatures())
+                    @test all(signature -> isempty(overlay_matches(signature)), previous_signatures)
+                    @test only(overlay_matches(unrelated_signature)).method === unrelated_overlay
+                    @test isempty(Revise.queue_errors)
                 end
             finally
                 rm_precompile("RedefOverlay")
