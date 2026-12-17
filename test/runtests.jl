@@ -4764,33 +4764,130 @@ end
     end
 
     if Revise.__bpart__[] && do_test("new assignment reads a stale constant")
-        @testset "new assignment reads a stale constant" begin
-            # `TIMED` is new, so it evaluates before `DEFAULT`, whose unchanged text reads the redefined `Grid`.
+        @testset "new assignment reads a stale constant (throw = $throw)" for throw in (false, true)
+            # New lines evaluate before the dependents of the redefined `Grid` are recomputed.
             test_directory = newtestdir()
             try
-                package_directory = joinpath(test_directory, "StaleConstRead", "src")
+                name = "StaleConstRead$(Int(throw))"
+                package_directory = joinpath(test_directory, name, "src")
                 mkpath(package_directory)
-                source_file = joinpath(package_directory, "StaleConstRead.jl")
+                source_file = joinpath(package_directory, "$name.jl")
                 source_code = """
-                    module StaleConstRead
+                    module $name
+                    struct Grid; points::Int; end
+                    build(::Type{Grid}) = Grid(5)
+                    const DEFAULT = Grid(1)
+                    const BUILT = build(Grid)
+                    const REPLACED = Grid(2)
+                    const REMOVED = Grid(3)
+                    const SEED = 1
+                    const DERIVED = Val(SEED)
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using $(Symbol(name))
+                sleep(mtimedelay)
+                revised_source = replace(source_code,
+                    "points::Int; end" => "points::Int32; end",
+                    "const REPLACED = Grid(2)\nconst REMOVED = Grid(3)\n" => """
+                        const REPLACED = Grid(4)
+                        const COPIED = identity(DEFAULT)
+                        const TIMED = Ref{Union{Nothing,Grid}}(DEFAULT)
+                        const TIMED_BUILT = Ref{Grid}(BUILT)
+                        sweeps(::typeof(TIMED)) = TIMED[].points
+                        """,
+                    "const SEED = 1\n" => "const SEED = 2\n",
+                    "const DERIVED = Val(SEED)\n" => """
+                        const DERIVED = Val(SEED)
+                        const SECOND = (DERIVED === Val(2) || error("stale derived constant"); DERIVED)
+                        """)
+                write(source_file, revised_source)
+                sleep(mtimedelay)
+                Revise.revise(; throw)
+                @test isempty(Revise.queue_errors)
+                package = Base.invokelatest(getglobal, Main, Symbol(name))
+                value(field) = Base.invokelatest(getglobal, package, field)
+                @test value(:TIMED)[] === value(:DEFAULT)
+                @test value(:TIMED_BUILT)[] === value(:BUILT)
+                @test value(:COPIED) === value(:DEFAULT)
+                @test value(:REPLACED).points === Int32(4)
+                @test value(:SECOND) === Val(2)
+                @test !Base.invokelatest(isdefinedglobal, package, :REMOVED)
+                @test Base.invokelatest(value(:sweeps), value(:TIMED)) === Int32(1)
+            finally
+                rm_precompile("StaleConstRead$(Int(throw))")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("a failure that outlasts the second revision")
+        @testset "a failure that outlasts the second revision" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "StillFailing", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "StillFailing.jl")
+                source_code = """
+                    module StillFailing
                     struct Grid; points::Int; end
                     const DEFAULT = Grid(1)
                     end
                     """
                 write(source_file, source_code)
                 sleep(mtimedelay)
-                @eval using StaleConstRead
+                @eval using StillFailing
+                sleep(mtimedelay)
+                revised_source = replace(source_code, "points::Int; end" => "points::Int32; end",
+                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst BROKEN = error(\"broken for good\")\n")
+                write(source_file, revised_source)
+                sleep(mtimedelay)
+                @test_throws Revise.ReviseEvalException Revise.revise(; throw=true)
+                # The failing file must not put the old `Grid` back.
+                @test Base.invokelatest(() -> fieldtype(StillFailing.Grid, :points)) === Int32
+                @test Base.invokelatest(() -> StillFailing.DEFAULT.points) === Int32(1)
+                pkgdata = Revise.pkgdatas[Base.PkgId(StillFailing)]
+                pkgfile = (pkgdata, only(Revise.srcfiles(pkgdata)))
+                @test pkgfile in Revise.revision_queue
+                delete!(Revise.revision_queue, pkgfile)
+            finally
+                rm_precompile("StillFailing")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("failed dependency replay during worklist retry")
+        @testset "failed dependency replay during worklist retry" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "FailedDependencyReplay", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "FailedDependencyReplay.jl")
+                source_code = """
+                    module FailedDependencyReplay
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    const CHECKED = (fieldtype(Grid, :points) === Int || error("unsupported point type"); Grid(2))
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using FailedDependencyReplay
                 sleep(mtimedelay)
                 revised_source = replace(source_code,
                     "points::Int; end" => "points::Int32; end",
-                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Union{Nothing,Grid}}(DEFAULT)\nsweeps(::typeof(TIMED)) = TIMED[].points\n")
+                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
                 write(source_file, revised_source)
-                @yry()
-                @test isempty(Revise.queue_errors)
-                @test Base.invokelatest(() -> StaleConstRead.TIMED[] === StaleConstRead.DEFAULT)
-                @test Base.invokelatest(() -> StaleConstRead.sweeps(StaleConstRead.TIMED)) === Int32(1)
+                @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") yry()
+                @test Base.invokelatest(() -> FailedDependencyReplay.TIMED[] === FailedDependencyReplay.DEFAULT)
+                pkgdata = Revise.pkgdatas[Base.PkgId(FailedDependencyReplay)]
+                file = only(Revise.srcfiles(pkgdata))
+                @test haskey(Revise.queue_errors, (pkgdata, file))
+                pop!(Revise.queue_errors, (pkgdata, file), nothing)
             finally
-                rm_precompile("StaleConstRead")
+                rm_precompile("FailedDependencyReplay")
                 pop!(LOAD_PATH)
             end
         end

@@ -2134,10 +2134,12 @@ end
     Reevaluate tracked assignments and method definitions in load order when a dependency changes.
     Compare current bindings with their values at `world`, before the revision.
     Use `evaluated_world` for new expressions evaluated during this revision.
+    Leave the error of a line that `waiting(mod, rex)` reports to the retry that evaluates it.
     """
     function reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::AbstractSet{<:Type},
-            world::UInt, evaluated_world::UInt, worker_ps::AbstractVector)
+            world::UInt, evaluated_world::UInt, worker_ps::AbstractVector;
+            waiting = Returns(false))
         fresh = fresh_expressions(parsed)
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         # Only a redefined type or a new assignment changes a global that other source reads.
@@ -2174,9 +2176,12 @@ end
                     delete!(exs_infos, rex)
                     bt = catch_backtrace()
                     log_caught(err, bt, "ReevalAssignmentFailed"; deltainfo=(mod, rex))
-                    push!(revision_errors, (pkgdata, file))
-                    queue_errors[(pkgdata, file)] = (err, bt)
-                    push!(failures, (err, bt))
+                    # The retry of a waiting line evaluates it again and reports its error.
+                    if !waiting(mod, rex)
+                        push!(revision_errors, (pkgdata, file))
+                        queue_errors[(pkgdata, file)] = (err, bt)
+                        push!(failures, (err, bt))
+                    end
                 end
             end
         end
@@ -2187,7 +2192,7 @@ end
 else
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
-            ::UInt, ::UInt, ::AbstractVector) =
+            ::UInt, ::UInt, ::AbstractVector; waiting = Returns(false)) =
         revision_errors
 end
 
@@ -2660,13 +2665,16 @@ function evaluate_entry!(pass::RevisionPass, entry::RevisionEntry, p::Int)
     return progress
 end
 
-# Try every pending expression of the worklist. An expression can fail because it uses a
-# definition that a file later in the worklist supplies in this same pass (all
-# deletions precede evaluation, so nothing is lost by waiting); after a round in which
-# some expression succeeded, the failed expressions are tried again. Rounds end when
-# one makes no progress.
-function evaluate_rounds!(pass::RevisionPass)
+"""
+Try every pending expression of the worklist. Return whether any expression succeeded.
+
+An expression can fail because it uses a definition that a later file supplies in the same
+pass; all deletions precede evaluation. Try failed expressions again after a round in which
+some expression succeeded.
+"""
+function evaluate_rounds!(pass::RevisionPass)::Bool
     worklist = pass.worklist
+    ran = false
     progress = true
     while progress && !pass.interrupt
         pass.round += 1
@@ -2680,12 +2688,13 @@ function evaluate_rounds!(pass::RevisionPass)
             (isempty(entry.pending) || entry.round == pass.round) && continue
             progress |= evaluate_entry!(pass, entry, p)
         end
+        ran |= progress
         all(entry -> isempty(entry.pending), worklist) && break
     end
-    return nothing
+    return ran
 end
 
-# Store the expressions of a file, and its `queue_errors` entry or lack of one.
+"""Store the expressions of a file, and add or remove its `queue_errors` entry."""
 function record_entry!(pass::RevisionPass, entry::RevisionEntry)
     (; pkgdata, file, idx, pending, err) = entry
     mod_exs_infos_new = entry.mod_exs_infos
@@ -2695,7 +2704,8 @@ function record_entry!(pass::RevisionPass, entry::RevisionEntry)
     end
     if isempty(pending)
         realias_orphaned_bindings!(mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
-        delete!(queue_errors, (pkgdata, file))
+        # A failed re-evaluation of an unchanged line keeps its error.
+        (pkgdata, file) in pass.revision_errors || delete!(queue_errors, (pkgdata, file))
     else
         pass.throw && Base.throw(err)
         push!(pass.revision_errors, (pkgdata, file))
@@ -2704,30 +2714,86 @@ function record_entry!(pass::RevisionPass, entry::RevisionEntry)
     return nothing
 end
 
-# Evaluate every entry of the worklist, then record the results. An expression can also
-# fail because it reads a constant that still holds a value of a replaced type, so
-# `reeval_stale(evaluated_world)` recomputes such constants before the failures are tried
-# once more. Return the world whose bindings the unchanged assignments are current with.
-function evaluate_worklist!(reeval_stale, pass::RevisionPass)
-    evaluate_rounds!(pass)
-    current_world = pass.world
-    if !pass.interrupt && !all(entry -> isempty(entry.pending), pass.worklist)
-        # `reeval_stale` reads the stored expressions, so store the finished files first.
-        for entry in pass.worklist
-            isempty(entry.pending) && record_entry!(pass, entry)
-        end
-        filter!(entry -> !isempty(entry.pending), pass.worklist)
-        evaluated_world = Base.get_world_counter()
-        reeval_stale(evaluated_world)
-        current_world = Base.get_world_counter()
-        current_world > evaluated_world && evaluate_rounds!(pass)
+"""
+Show the steps that follow evaluation the live source of an unfinished file: the expressions
+that ran, and the unchanged ones that still wait. They would otherwise read the old source,
+which puts a replaced struct or constant back.
+"""
+function show_live!(entry::RevisionEntry)
+    stored = fileinfo(entry.pkgdata, entry.idx)
+    live = ModuleExprsInfos()
+    for (mod, exs_infos) in entry.mod_exs_infos
+        waiting = Set(get(entry.pending, mod, RelocatableExpr[]))
+        known = get(stored.mod_exs_infos, mod, empty_exs_infos)
+        live[mod] = ExprsInfos(rex => get(known, rex, infos) for (rex, infos) in exs_infos
+                               if !(rex in waiting) || haskey(known, rex))
     end
+    entry.pkgdata.fileinfos[entry.idx] = FileInfo(live, stored)
+    return nothing
+end
+
+"""Whether line `rex` of module `mod` still waits for a successful evaluation."""
+is_waiting(pass::RevisionPass, mod::Module, rex::RelocatableExpr)::Bool =
+    any(entry -> rex in get(entry.pending, mod, RelocatableExpr[]), pass.worklist)
+
+"""
+Put back the record `old` of a file that was shown with its live source. Keep what
+re-evaluation changed: new signatures, and lines it dropped so that they evaluate again.
+"""
+function restore!(entry::RevisionEntry, old::FileInfo)
+    live = fileinfo(entry.pkgdata, entry.idx).mod_exs_infos
+    target = isempty(entry.pending) ? entry.mod_exs_infos : old.mod_exs_infos
+    for (mod, exs_infos) in entry.mod_exs_infos, rex in keys(exs_infos)
+        haskey(target, mod) && haskey(target[mod], rex) || continue
+        if haskey(live[mod], rex)
+            target[mod][rex] = live[mod][rex]
+        elseif !isempty(entry.pending)
+            delete!(target[mod], rex)
+        end
+    end
+    entry.pkgdata.fileinfos[entry.idx] = old
+    return nothing
+end
+
+"""
+Evaluate the worklist and record the finished files. Keep the unfinished files in the worklist,
+showing their live source. Return the stored record that each of them had before.
+"""
+function evaluate_worklist!(pass::RevisionPass)::Dict{RevisionEntry,FileInfo}
+    evaluate_rounds!(pass)
+    for entry in pass.worklist
+        isempty(entry.pending) && record_entry!(pass, entry)
+    end
+    filter!(entry -> !isempty(entry.pending), pass.worklist)
+    stored = Dict(entry => fileinfo(entry.pkgdata, entry.idx) for entry in pass.worklist)
+    foreach(show_live!, pass.worklist)
+    return stored
+end
+
+"""
+Try the unfinished files again, then restore the records of those that still fail and record
+all of them.
+
+A new line can read a constant that held a replaced type, or call a method that was not yet
+bound to it, until the steps after evaluation have run. `reeval(before, after)` re-evaluates
+the unchanged lines that read a binding changed between those worlds. `evaluated_world` is
+the world after the first evaluation.
+"""
+function finish_worklist!(reeval, pass::RevisionPass, stored::Dict{RevisionEntry,FileInfo}, evaluated_world::UInt)
+    retry = !pass.interrupt && Base.get_world_counter() > evaluated_world
+    while retry && any(entry -> !isempty(entry.pending), pass.worklist)
+        before = Base.get_world_counter()
+        retry = evaluate_rounds!(pass)
+        foreach(show_live!, keys(stored))
+        retry && reeval(before, Base.get_world_counter())
+    end
+    foreach(((entry, old),) -> restore!(entry, old), collect(stored))
     foreach(entry -> record_entry!(pass, entry), pass.worklist)
     for entry in pass.worklist
         (isempty(entry.pending) || entry.err === nothing) && continue
         throw_deferred(entry.err, entry.bt)
     end
-    return current_world
+    return nothing
 end
 
 """
@@ -2891,10 +2957,7 @@ function _revise(; throw::Bool=false)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
-        current_world = evaluate_worklist!(pass) do evaluated_world
-            __bpart__[] &&
-                reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps)
-        end
+        stored = evaluate_worklist!(pass)
         evaluated_world = Base.get_world_counter()
         interrupt |= pass.interrupt
 
@@ -2930,7 +2993,14 @@ function _revise(; throw::Bool=false)
         end
         # Assignments whose unchanged source reads a struct or constant redefined above.
         __bpart__[] && !isempty(finished) &&
-            reeval_dependent_assignments!(revision_errors, parsed, handled_types, current_world, evaluated_world, worker_ps)
+            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps;
+                waiting = (mod, rex) -> is_waiting(pass, mod, rex))
+        finish_worklist!(pass, stored, evaluated_world) do before, after
+            __bpart__[] &&
+                reeval_dependent_assignments!(revision_errors, parsed, handled_types, before, after, worker_ps;
+                    waiting = (mod, rex) -> is_waiting(pass, mod, rex))
+        end
+        interrupt |= pass.interrupt
 
         # Error handling
         if interrupt
