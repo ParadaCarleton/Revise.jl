@@ -2183,6 +2183,7 @@ end
             world::UInt, evaluated_world::UInt, worker_ps::AbstractVector;
             pass::Union{Nothing,RevisionPass}=nothing,
             fresh::AbstractSet{Tuple{Module,RelocatableExpr}}=fresh_expressions(parsed))
+        pass !== nothing && pass.interrupt && return revision_errors
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         # Only a redefined type or a new assignment changes a global that other source reads.
         isempty(handled_types) && !any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh) &&
@@ -2218,8 +2219,10 @@ end
                     delete!(exs_infos, rex)
                     bt = catch_backtrace()
                     log_caught(err, bt, "ReevalAssignmentFailed"; deltainfo=(mod, rex))
+                    interrupted = err isa InterruptException
+                    interrupted && pass !== nothing && (pass.interrupt = true)
                     # The retry of a waiting line evaluates it again and reports its error.
-                    if pass === nothing || !is_waiting(pass, mod, rex)
+                    if pass === nothing || interrupted || !is_waiting(pass, mod, rex)
                         pass === nothing || push!(pass.dropped, (mod, rex))
                         push!(revision_errors, (pkgdata, file))
                         queue_errors[(pkgdata, file)] = (err, bt)
@@ -2227,6 +2230,7 @@ end
                     end
                 end
             end
+            pass !== nothing && pass.interrupt && break
         end
         isempty(survivors) || redefine_bindings!(revision_errors, survivors, IdSet{Type}(), Base.get_world_counter(), worker_ps)
         isempty(failures) || throw_deferred(first(failures)...)
@@ -2706,6 +2710,13 @@ function record_entry!(pass::RevisionPass, entry::RevisionEntry)
         # A failed re-evaluation of an unchanged line keeps its error.
         (pkgdata, file) in pass.revision_errors || delete!(queue_errors, (pkgdata, file))
     else
+        if pass.interrupt && (pkgdata, file) in pass.revision_errors
+            interrupted_error, _ = queue_errors[(pkgdata, file)]
+            if interrupted_error isa InterruptException
+                pass.throw && Base.throw(interrupted_error)
+                return nothing
+            end
+        end
         pass.throw && Base.throw(err)
         push!(pass.revision_errors, (pkgdata, file))
         queue_errors[(pkgdata, file)] = (err, entry.bt)
@@ -2781,7 +2792,7 @@ the first evaluation.
 function finish_worklist!(pass::RevisionPass, stored::AbstractDict{RevisionEntry,FileInfo}, evaluated_world::UInt,
         parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, worker_ps::AbstractVector)
     retry = !pass.interrupt && Base.get_world_counter() > evaluated_world
-    while retry && any(entry -> !isempty(entry.pending), pass.worklist)
+    while retry && !pass.interrupt && any(entry -> !isempty(entry.pending), pass.worklist)
         fresh = fresh_expressions(parsed)
         filter!(location -> is_waiting(pass, location...), fresh)
         before = Base.get_world_counter()

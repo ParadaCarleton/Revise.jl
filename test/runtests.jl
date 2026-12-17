@@ -4945,6 +4945,51 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("interrupt during dependency replay")
+        @testset "interrupt during dependency replay" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "InterruptedDependencyReplay", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "InterruptedDependencyReplay.jl")
+                source_code = """
+                    module InterruptedDependencyReplay
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    const INTERRUPTED = Ref(false)
+                    const CHECKED = begin
+                        if fieldtype(Grid, :points) === Int32 && !INTERRUPTED[]
+                            INTERRUPTED[] = true
+                            throw(InterruptException())
+                        end
+                        Grid(2)
+                    end
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using InterruptedDependencyReplay
+                sleep(mtimedelay)
+                revised_source = replace(source_code,
+                    "points::Int; end" => "points::Int32; end",
+                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
+                write(source_file, revised_source)
+                @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") yry()
+                @test Base.invokelatest(() -> InterruptedDependencyReplay.INTERRUPTED[])
+                @test !Base.invokelatest(isdefinedglobal, InterruptedDependencyReplay, :TIMED)
+                pkgdata = Revise.pkgdatas[Base.PkgId(InterruptedDependencyReplay)]
+                pkgfile = (pkgdata, only(Revise.srcfiles(pkgdata)))
+                @test first(Revise.queue_errors[pkgfile]) isa InterruptException
+                @test pkgfile in Revise.revision_queue
+                pop!(Revise.queue_errors, pkgfile, nothing)
+                @lock Revise.revise_lock delete!(Revise.revision_queue, pkgfile)
+            finally
+                rm_precompile("InterruptedDependencyReplay")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     do_test("dependent re-evaluation inputs") && @testset "dependent re-evaluation inputs" begin
         revision_errors = Tuple{Revise.PkgData,String}[]
         parsed_revisions = Tuple{Revise.PkgData,String,Int,Any,Revise.ModuleExprsInfos,Bool}[]
