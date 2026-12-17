@@ -1,68 +1,80 @@
-#     old_methods_with(oldtypename::Core.TypeName) -> Union{Nothing, Set{Method}}
-#
-# Find all methods whose signature references `oldtypename`.
-#
-# When a type is redefined, methods that reference the old type in their signature
-# need to be re-evaluated. This function traverses the global method table and
-# collects all methods that have `oldtypename` in any of their signature parameters.
-#
-# For example, if `OldType` is being redefined and there exists a method
-# `foo(x::OldType)`, that method will be included in the returned set.
-#
-# See also [`old_types_with`](@ref).
-function old_methods_with(oldtypename::Core.TypeName)
-    meths = Ref{Union{Nothing,Set{Method}}}(nothing)
-    methodtable = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
-    Base.visit(methodtable) do method
-        # Walk the whole signature, `where` binders included: the old type may only
-        # appear in a static parameter's bound (`f(::P) where {P<:OldType}`), which
-        # `Base.unwrap_unionall` does not expose on every Julia version.
-        if is_with_oldtypename(method.sig, oldtypename)
-            if meths[] === nothing
-                meths[] = Set{Method}()
+"""
+    old_methods_with(oldtypename::Core.TypeName, external_tables, world::UInt) -> Union{Nothing, Set{Method}}
+
+Find methods with `oldtypename` in a signature or parameter bound.
+Search the global method table and the supplied external tables.
+Include external methods active at `world`.
+Return `nothing` if the search finds zero matching methods.
+"""
+function old_methods_with(oldtypename::Core.TypeName, external_tables::AbstractSet{Core.MethodTable}, world::UInt)
+    matching_methods = Set{Method}()
+    global_table = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
+    for method_table in Iterators.flatten(((global_table,), external_tables))
+        Base.visit(method_table) do method
+            # Walk the whole signature, `where` binders included: the old type may only
+            # appear in a static parameter's bound (`f(::P) where {P<:OldType}`), which
+            # `Base.unwrap_unionall` does not expose on every Julia version.
+            is_with_oldtypename(method.sig, oldtypename) || return
+            if method_table !== global_table
+                key = MethodInfoKey(method_table, method.sig)
+                resolve_signature_method(key, world) === method || return
             end
-            push!(meths[]::Set{Method}, method)
+            push!(matching_methods, method)
         end
     end
-    return meths[]
+    return isempty(matching_methods) ? nothing : matching_methods
 end
 
-# Every type reachable as `subtypes(Any)` recursively is the
-# canonical binding of some name in some loaded module. Enumerate them in a
-# single pass over module bindings, rather than issuing one `subtypes` query per
-# type: `subtypes(T)` rescans every loaded module's names on each call, so the
-# recursive walk costs one full system-wide name scan per abstract parent
-# (O(#abstract-types × #names)), whereas one binding sweep is O(#names).
-function all_named_types(world::UInt=Base.get_world_counter())
+"""
+Find canonical type bindings in loaded modules at `world`.
+Scan module names once for all types.
+"""
+all_named_types(world::UInt=Base.get_world_counter()) = named_types_and_tables(world).types
+
+"""
+    named_types_and_tables(world::UInt) -> (; types, external_tables)
+
+Find canonical type bindings and directly bound external method tables in loaded modules.
+Read both sets of bindings at `world` in one scan.
+"""
+function named_types_and_tables(world::UInt)
     types = Base.IdSet{Type}()
-    seen = Base.IdSet{Module}()
-    work = Base.loaded_modules_array()
-    while !isempty(work)
-        m = pop!(work)
-        m in seen && continue
-        push!(seen, m)
+    external_tables = Base.IdSet{Core.MethodTable}()
+    visited_modules = Base.IdSet{Module}()
+    pending_modules = Base.loaded_modules_array()
+    while !isempty(pending_modules)
+        loaded_module = pop!(pending_modules)
+        loaded_module in visited_modules && continue
+        push!(visited_modules, loaded_module)
         # `unsorted_names` skips the per-module name sort that `names` does; since
         #  the result is an unordered set, order is irrelevant here.
         # The name list also depends on the world: an older one misses names that a revision created.
-        for s in Base.invoke_in_world(world, Base.unsorted_names, m; all=true)::Vector{Symbol}
+        for binding_name in Base.invoke_in_world(world, Base.unsorted_names, loaded_module; all=true)::Vector{Symbol}
             # Read bindings at `world` (the revision's pre-deletion snapshot). With Revise's own
             # dispatch pinned to its frozen init world (issue #552), a plain access would miss or
             # stale-read types defined or redefined after Revise initialized.
-            (!Base.invoke_in_world(world, Base.isdeprecated, m, s) && Base.invoke_in_world(world, isdefinedglobal, m, s)) || continue
-            t = Base.invoke_in_world(world, getglobal, m, s)
-            if t isa Type
-                dt = Base.unwrap_unionall(t)
+            Base.invoke_in_world(world, Base.isdeprecated, loaded_module, binding_name) && continue
+            Base.invoke_in_world(world, isdefinedglobal, loaded_module, binding_name) || continue
+            binding_contents = Base.invoke_in_world(world, getglobal, loaded_module, binding_name)
+            if binding_contents isa Type
+                datatype = Base.unwrap_unionall(binding_contents)
                 # Keep only the canonical binding (a type's home module/name)
                 # so re-exports and imports don't enter the set more than once.
-                if dt isa DataType && dt.name.name === s && dt.name.module === m && t !== Any
-                    push!(types, t)
+                if datatype isa DataType && datatype.name.name === binding_name &&
+                        datatype.name.module === loaded_module && binding_contents !== Any
+                    push!(types, binding_contents)
                 end
-            elseif t isa Module && nameof(t) === s && parentmodule(t) === m && t !== m && t !== Base
-                push!(work, t)
+            elseif binding_contents isa Module && nameof(binding_contents) === binding_name &&
+                    parentmodule(binding_contents) === loaded_module && binding_contents !== loaded_module && binding_contents !== Base
+                push!(pending_modules, binding_contents)
+            elseif binding_contents isa Core.MethodTable
+                push!(external_tables, binding_contents)
             end
         end
     end
-    return types
+    # `Core` binds the global method table, which `old_methods_with` visits on its own.
+    @static isdefinedglobal(Core, :methodtable) && delete!(external_tables, Core.methodtable)
+    return (; types, external_tables)
 end
 
 # TODO Use fixed sized FIFO cache?
@@ -93,19 +105,11 @@ function fieldtypes_array(@nospecialize(type))
     return ftypes
 end
 
-#     old_types_with(oldtypename::Core.TypeName, alltypes::Base.IdSet{Type}) -> Union{Nothing, Base.IdSet{Type}}
-#
-# Find all types whose field types reference `oldtypename`.
-#
-# When a type is redefined, other types that use it as a field type also need to
-# be re-evaluated. This function traverses all known types and collects those that
-# have `oldtypename` in any of their field types.
-#
-# For example, if `Inner` is being redefined and there exists
-# `struct Outer; x::Inner; end`, then `Outer` will be included in the returned set.
-#
-# See also [`old_methods_with`](@ref).
-function old_types_with(oldtypename::Core.TypeName, alltypes::Base.IdSet{Type})
+"""
+Find types in `alltypes` with `oldtypename` in a field type.
+Return `nothing` if the search finds zero matching types.
+"""
+function old_types_with(oldtypename::Core.TypeName, alltypes::AbstractSet{<:Type})
     related_types = nothing
     for type in alltypes
         types = fieldtypes_cached(type)

@@ -2458,6 +2458,116 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("Struct redefinition with overlay methods")
+        @testset "Struct redefinition with overlay methods" begin
+            # An overlay method lives in an external method table. When a struct in its
+            # signature changes, Revise must re-evaluate the overlay as it does the ordinary
+            # method. Without this, the overlay keeps the old struct and never matches again.
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "RedefOverlay", "src")
+                mkpath(package_directory)
+                source(fields::String) = """
+                    module RedefOverlay
+                    Base.Experimental.@MethodTable(method_table)
+                    struct Costs{T}
+                        $fields
+                    end
+                    struct Settings{T}
+                        costs::Costs{T}
+                    end
+                    direct(::Costs) = :ordinary
+                    Base.Experimental.@overlay method_table direct(::Costs) = :overlay
+                    nested(::Settings{T}, ::T) where {T<:Real} = :ordinary
+                    Base.Experimental.@overlay method_table nested(::Settings{T}, ::T) where {T<:Real} = :overlay
+                    function overlay_only end
+                    Base.Experimental.@overlay method_table overlay_only(::Costs) = :overlay
+                    unrelated(::Int) = :ordinary
+                    Base.Experimental.@overlay method_table unrelated(::Int) = :overlay
+                    end
+                    """
+                filename = joinpath(package_directory, "RedefOverlay.jl")
+                write(filename, source("base::T"))
+                sleep(mtimedelay)
+                @eval using RedefOverlay
+                sleep(mtimedelay)
+                overlay_matches(signature::Type) = something(Base._methods_by_ftype(
+                    signature, RedefOverlay.method_table, -1, Base.get_world_counter()), ())
+                dependent_signatures() = (
+                    only(methods(RedefOverlay.direct)).sig,
+                    only(methods(RedefOverlay.nested)).sig,
+                    Tuple{typeof(RedefOverlay.overlay_only), RedefOverlay.Costs},
+                )
+                unrelated_signature = only(methods(RedefOverlay.unrelated)).sig
+                unrelated_overlay = only(overlay_matches(unrelated_signature)).method
+                @test all(signature -> isone(length(overlay_matches(signature))), dependent_signatures())
+                # Add a field, remove it, and add it again.
+                for fields in ("base::T; share::T", "base::T", "base::T; share::T")
+                    previous_signatures = dependent_signatures()
+                    write(filename, source(fields))
+                    @yry()
+                    @test fieldcount(@invokelatest(RedefOverlay.Costs)) == count("::", fields)
+                    @test all(signature -> isone(length(overlay_matches(signature))), dependent_signatures())
+                    @test all(signature -> isempty(overlay_matches(signature)), previous_signatures)
+                    @test only(overlay_matches(unrelated_signature)).method === unrelated_overlay
+                    @test isempty(Revise.queue_errors)
+                end
+            finally
+                rm_precompile("RedefOverlay")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("Struct redefinition with indirect overlay table")
+        @testset "Struct redefinition with indirect overlay table" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "RedefIndirectOverlay", "src")
+                mkpath(package_directory)
+                source(fields::AbstractString) = """
+                    __precompile__(false)
+                    module RedefIndirectOverlay
+                    function new_table_storage()
+                        storage_module = Module(:RedefIndirectOverlayStorage)
+                        Core.eval(storage_module, :(Base.Experimental.@MethodTable(method_table)))
+                        return storage_module
+                    end
+                    const storage = (; scope=new_table_storage())
+                    overlay_table() = getglobal(storage.scope, :method_table)
+                    struct Costs
+                        $fields
+                    end
+                    include("methods.jl")
+                    end
+                    """
+                filename = joinpath(package_directory, "RedefIndirectOverlay.jl")
+                write(filename, source("base::Int"))
+                write(joinpath(package_directory, "methods.jl"), """
+                    direct(::Costs) = :ordinary
+                    Base.Experimental.@overlay overlay_table() direct(::Costs) = :overlay
+                    """)
+                sleep(mtimedelay)
+                @eval using RedefIndirectOverlay
+                sleep(mtimedelay)
+                method_table = RedefIndirectOverlay.overlay_table()
+                overlay_matches(signature::Type) = something(Base._methods_by_ftype(
+                    signature, method_table, -1, Base.get_world_counter()), ())
+                previous_signature = only(methods(RedefIndirectOverlay.direct)).sig
+                @test isone(length(overlay_matches(previous_signature)))
+
+                write(filename, source("base::Int; share::Int"))
+                @yry(files=(filename,))
+                current_signature = only(methods(RedefIndirectOverlay.direct)).sig
+                @test isone(length(overlay_matches(current_signature)))
+                @test isempty(overlay_matches(previous_signature))
+                @test isempty(Revise.queue_errors)
+            finally
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("Struct redefined twice in one revision")
         @testset "Struct redefined twice in one revision" begin
             # Evaluate the edited struct against its current field types.

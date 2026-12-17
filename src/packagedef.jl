@@ -1100,14 +1100,15 @@ function clear_method_tracking!(key::MethodInfoKey, method::Method)
 end
 
 function handle_type_deletion!(
-        typeinfo::TypeInfo, reeval_list::IdSet{Union{Method,Type}}, handled_types::IdSet{Type}, world::UInt
+        typeinfo::TypeInfo, reeval_list::AbstractSet{Union{Method,Type}}, handled_types::AbstractSet{Type}, world::UInt
     )
     oldtypename = typeinfo.typname
     with_logger(_debug_logger) do
         old_list = copy(reeval_list)
         oldtype = Base.invoke_in_world(world, getglobal, oldtypename.module, oldtypename.name)::Type
-        alltypes = all_named_types(world) # snapshot the old type universe at the revision world
-        record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, alltypes)
+        # Snapshot the old type universe and the external method tables at the revision world.
+        (; types, external_tables) = named_types_and_tables(world)
+        record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, types, external_tables; world)
         diff = setdiff(reeval_list, old_list)
         @debug "DeleteType" _group="Action" time=time() deltainfo=(oldtype,diff)
     end
@@ -1115,8 +1116,8 @@ function handle_type_deletion!(
 end
 
 function record_invalidations_for_type_deletion!(
-        @nospecialize(oldtype::Type), reeval_list::IdSet{Union{Method,Type}}, handled_types::IdSet{Type},
-        alltypes::Base.IdSet{Type}
+        @nospecialize(oldtype::Type), reeval_list::AbstractSet{Union{Method,Type}}, handled_types::AbstractSet{Type},
+        alltypes::AbstractSet{<:Type}, external_tables::AbstractSet{Core.MethodTable}; world::UInt
     )
     push!(handled_types, oldtype)
 
@@ -1131,7 +1132,7 @@ function record_invalidations_for_type_deletion!(
     @assert oldtypename.wrapper === oldtype "expected the canonical binding of $(oldtypename), got $(oldtype)"
 
     # Find all methods restricted to `oldtype`
-    meths = old_methods_with(oldtypename)
+    meths = old_methods_with(oldtypename, external_tables, world)
     meths !== nothing && union!(reeval_list, meths)
 
     # Find all types using `oldtype`
@@ -1152,13 +1153,13 @@ function record_invalidations_for_type_deletion!(
     for oldsubtype in oldsubtypes
         oldsubtype in handled_types && continue
         push!(reeval_list, oldsubtype)
-        record_invalidations_for_type_deletion!(oldsubtype, reeval_list, handled_types, alltypes)
+        record_invalidations_for_type_deletion!(oldsubtype, reeval_list, handled_types, alltypes, external_tables; world)
     end
 
     # `related_types` will also be recursively redefined, so we need to invalidate methods/types related to them as well
     related_types !== nothing && for related_type in related_types
         related_type in handled_types && continue
-        record_invalidations_for_type_deletion!(related_type, reeval_list, handled_types, alltypes)
+        record_invalidations_for_type_deletion!(related_type, reeval_list, handled_types, alltypes, external_tables; world)
     end
 end
 
@@ -1895,7 +1896,9 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                             method = resolve_signature_method(key, evaluated_world)
                             # A new method can retain a replaced type even when its signature also existed at `world`.
                             if method !== nothing && method.primary_world <= world
-                                method in reeval_list || any(name -> is_with_oldtypename(key.sig, name), superseded_names) || continue
+                                # A recorded overlay can name a table outside the binding scan.
+                                type_names = key.mt === nothing ? superseded_names : replaced_names
+                                method in reeval_list || any(name -> is_with_oldtypename(key.sig, name), type_names) || continue
                             elseif method === nothing || !any(name -> is_with_oldtypename(key.sig, name), replaced_names)
                                 method = resolve_signature_method(key, world)
                                 method !== nothing && method in reeval_list || continue
