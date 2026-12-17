@@ -104,6 +104,12 @@ Revise.remove_callback
 Revise.revise_file_now
 Revise.redefine_bindings!
 Revise.old_methods_with
+Revise.closures_to_rebuild
+Revise.closure_typename
+Revise.closure_bindings
+Revise.is_compiler_named
+Revise.refers_to
+Revise.any_global_ref
 Revise.old_types_with
 Revise.all_named_types
 Revise.named_types_and_tables
