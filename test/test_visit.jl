@@ -5,8 +5,8 @@ using Revise, Test
 function record_invalidations_for_type_deletion(@nospecialize oldtype)
     reeval_list = IdSet{Union{Method,Type}}()
     handled_types = IdSet{Type}()
-    alltypes = Revise.all_named_types()
-    Revise.record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, alltypes)
+    (; types, external_tables) = Revise.named_types_and_tables(Base.get_world_counter())
+    Revise.record_invalidations_for_type_deletion!(oldtype, reeval_list, handled_types, types, external_tables)
     return reeval_list
 end
 
