@@ -5582,12 +5582,12 @@ end
                 type_file = joinpath(package_directory, "types.jl")
                 entry_source = """
                     module StructDroppedInclude
+                    include("dropped.jl")
                     include("types.jl")
                     include("users.jl")
-                    include("dropped.jl")
                     end
                     """
-                write(type_file, "struct Parcel; a::Int; end\n")
+                write(type_file, "struct Parcel; a::Int; end\nconst DEFAULT = Parcel(1)\n")
                 write(joinpath(package_directory, "users.jl"), """
                     content(parcel::Parcel) = parcel.a
                     struct Envelope; parcel::Parcel; end
@@ -5601,10 +5601,15 @@ end
                 previous_parcel = StructDroppedInclude.Parcel(2)
                 @test StructDroppedInclude.content(previous_parcel) == 2
 
-                write(type_file, "struct Parcel; a::Int; b::Int; Parcel(a) = new(a, 0); end\n")
+                write(type_file, """
+                    struct Parcel; a::Int; b::Int; Parcel(a) = new(a, 0); end
+                    const DEFAULT = Parcel(1)
+                    const TIMED = Ref{Parcel}(DEFAULT)
+                    """)
                 write(entry_file, replace(entry_source, "include(\"dropped.jl\")\n" => ""))
                 @yry(files=(type_file, entry_file))
                 @test isempty(Revise.queue_errors)
+                @test @invokelatest(StructDroppedInclude.TIMED[] === StructDroppedInclude.DEFAULT)
                 current_parcel = @invokelatest StructDroppedInclude.Parcel(3)
                 @test @invokelatest(StructDroppedInclude.content(current_parcel)) == 3
                 @test_throws MethodError @invokelatest(StructDroppedInclude.content(previous_parcel))

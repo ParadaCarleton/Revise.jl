@@ -2957,6 +2957,17 @@ function _revise(; throw::Bool=false)
             end
         end
 
+        # Compact file indices before the worklist saves them for evaluation and retry.
+        if !isempty(deleted_orphans)
+            for (position, (pkgdata, _)) in enumerate(finished)
+                idx = finished_idx[position]
+                finished_idx[position] -= count(deleted_orphans) do (owner, _, removed_idx, _)
+                    owner === pkgdata && removed_idx < idx
+                end
+            end
+            deregister_orphaned_includes!(deleted_orphans)
+        end
+
         # Do the evaluation
         pass = RevisionPass(revision_errors, reeval_list, handled_types, world, predictions, throw)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
@@ -2965,9 +2976,6 @@ function _revise(; throw::Bool=false)
         stored = evaluate_worklist!(pass)
         evaluated_world = Base.get_world_counter()
         interrupt |= pass.interrupt
-
-        # Evaluation above relies on stable `pkgdata.fileinfos` indices.
-        isempty(deleted_orphans) || deregister_orphaned_includes!(deleted_orphans)
 
         # Keep `Base.pkgorigins` version in sync with revised source (issue #684)
         for pkgdata in unique!(first.(finished))
