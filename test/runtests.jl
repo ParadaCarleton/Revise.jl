@@ -4836,10 +4836,12 @@ end
                     """)
                 settings_file = joinpath(package_directory, "settings.jl")
                 readers_file = joinpath(package_directory, "readers.jl")
+                write(joinpath(package_directory, "snapshot.jl"), "const SNAPSHOT = DERIVED\n")
                 write(settings_file, """
                     struct Grid; points::Int; end
                     const DEFAULT = Grid(1)
                     const SEED = 1
+                    const DERIVED = Val(SEED)
                     """)
                 write(readers_file, "seed() = SEED\n")
                 sleep(mtimedelay)
@@ -4850,11 +4852,14 @@ end
                     const DEFAULT = Grid(1)
                     const TIMED = Ref{Grid}(DEFAULT)
                     const SEED = 2
+                    const DERIVED = Val(SEED)
+                    include("snapshot.jl")
                     """)
                 write(readers_file, "seed() = SEED\nconst CAPTURED = Val(SEED)\n")
                 @yry(files=(settings_file, readers_file))
                 @test isempty(Revise.queue_errors)
                 @test Base.invokelatest(() -> RetryUpdatesAssignments.CAPTURED) === Val(2)
+                @test Base.invokelatest(() -> RetryUpdatesAssignments.SNAPSHOT) === Val(2)
             finally
                 rm_precompile("RetryUpdatesAssignments")
                 pop!(LOAD_PATH)

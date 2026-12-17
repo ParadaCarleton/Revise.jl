@@ -2791,7 +2791,19 @@ function finish_worklist!(pass::RevisionPass, stored::AbstractDict{RevisionEntry
         filter!(location -> is_waiting(pass, location...), fresh)
         before = Base.get_world_counter()
         retry = evaluate_rounds!(pass)
-        foreach(entry -> show_live!(entry, pass.dropped), keys(stored))
+        for entry in pass.worklist
+            if !haskey(stored, entry)
+                previous = fileinfo(entry.pkgdata, entry.idx)
+                stored[entry] = previous
+                for (mod, expressions) in entry.mod_exs_infos
+                    known = get(previous.mod_exs_infos, mod, empty_exs_infos)
+                    for rex in keys(expressions)
+                        haskey(known, rex) || push!(fresh, (mod, rex))
+                    end
+                end
+            end
+            show_live!(entry, pass.dropped)
+        end
         retry && __bpart__[] && reeval_dependent_assignments!(pass.revision_errors, parsed, pass.handled_types,
             before, Base.get_world_counter(), worker_ps; pass, fresh)
     end
