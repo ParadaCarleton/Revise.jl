@@ -2527,11 +2527,15 @@ end
             try
                 package_directory = joinpath(test_directory, "RedefClosure", "src")
                 mkpath(package_directory)
-                source(fields::AbstractString) = """
+                source(fields::AbstractString; new_factory::Bool=false) = """
                     module RedefClosure
                     struct Part
                         $fields
                     end
+                    struct Envelope
+                        part::Part
+                    end
+                    $(new_factory ? "factory() = (envelope::Envelope) -> envelope.part.x" : "")
                     make() = Part($(join(1:count("::", fields), ", ")))
                     doblock() = map([make()]) do part::Part
                         part.x
@@ -2562,9 +2566,10 @@ end
                 # Add a field, remove it, and add it again.
                 for fields in ("x::Int; y::Int", "x::Int", "x::Int; y::Int")
                     previous_nested_method = only(methods(RedefClosure.nested))
-                    write(filename, source(fields))
+                    write(filename, source(fields; new_factory=true))
                     @yry()
                     @test results() == expected
+                    @test Base.invokelatest(() -> RedefClosure.factory()(RedefClosure.Envelope(RedefClosure.make()))) == 1
                     @test only(methods(RedefClosure.nested)) !== previous_nested_method
                     @test only(methods(RedefClosure.untouched)) === untouched_method
                     @test isempty(Revise.queue_errors)

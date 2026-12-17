@@ -7,15 +7,17 @@ let binding = GlobalRef(@__MODULE__, :closure_binding_test)
 end
 
 ordinary_builder() = part -> part
-let ordinary_method = only(methods(ordinary_builder)), closure_method = only(methods(ordinary_builder()))
+let ordinary_method = only(methods(ordinary_builder)), closure_method = only(methods(ordinary_builder())),
+        world = Base.get_world_counter()
     @test isnothing(Revise.closure_typename(ordinary_method))
     @test Revise.closure_typename(closure_method) isa Core.TypeName
-    @test isempty(Revise.closures_to_rebuild(Base.IdSet{Method}([ordinary_method]), Base.get_world_counter()))
+    @test isempty(Revise.closures_to_rebuild(Base.IdSet{Method}([ordinary_method]), Core.TypeName[], world, world))
 end
 
 keyword_builder(; offset=1) = part -> part + offset
-let wrapper = only(methods(keyword_builder)), closure_method = only(methods(keyword_builder()))
-    rebuilt = Revise.closures_to_rebuild(Base.IdSet{Method}([closure_method]), Base.get_world_counter())
+let wrapper = only(methods(keyword_builder)), closure_method = only(methods(keyword_builder())),
+        world = Base.get_world_counter()
+    rebuilt = Revise.closures_to_rebuild(Base.IdSet{Method}([closure_method]), Core.TypeName[], world, world)
     @test Revise.refers_to(wrapper, rebuilt)
 end
 

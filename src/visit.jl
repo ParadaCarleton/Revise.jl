@@ -68,31 +68,44 @@ refers_to(@nospecialize(code::Any), bindings::AbstractSet{GlobalRef}) =
     code isa Expr && any(argument -> refers_to(argument, bindings), code.args)
 
 """
-Return the closures with a method in `reeval_list`, and the closures that build them at `world`.
+Return bindings of closures with stale signatures and the closures that build them.
+Include closures created during the revision before a dependent type was rebuilt.
 
 A closure's method has no signature that Revise recorded, so Revise cannot evaluate its
 expression by signature. The caller evaluates the methods that build these closures.
 """
-function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}}, world::UInt)
+function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}},
+        replaced_names::AbstractVector{Core.TypeName}, world::UInt, evaluated_world::UInt)
     rebuilt = Set{GlobalRef}()
     for reeval in reeval_list
         reeval isa Method || continue
         typename = closure_typename(reeval)
-        typename === nothing || union!(rebuilt, closure_bindings(typename, world))
+        typename === nothing || union!(rebuilt, closure_bindings(typename, evaluated_world))
+    end
+    if !isempty(replaced_names) && world < evaluated_world
+        global_table = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
+        Base.visit(global_table) do method
+            method.primary_world > world || return
+            any(name -> is_with_oldtypename(method.sig, name), replaced_names) || return
+            typename = closure_typename(method)
+            typename === nothing && return
+            resolve_signature_method(MethodInfoKey(nothing, method.sig), evaluated_world) === method || return
+            union!(rebuilt, closure_bindings(typename, evaluated_world))
+        end
     end
     isempty(rebuilt) && return rebuilt
     # A closure can be built inside another closure, so search the other closures until none is added.
     others = @NamedTuple{bindings::Union{Tuple{GlobalRef},Tuple{GlobalRef,GlobalRef}}, method::Method}[]
     for mod in Set(binding.mod for binding in rebuilt),
-            name in Base.invoke_in_world(world, Base.unsorted_names, mod; all=true)
-        is_compiler_named(name) && Base.invoke_in_world(world, isdefinedglobal, mod, name) || continue
-        ftype = Base.invoke_in_world(world, getglobal, mod, name)
+            name in Base.invoke_in_world(evaluated_world, Base.unsorted_names, mod; all=true)
+        is_compiler_named(name) && Base.invoke_in_world(evaluated_world, isdefinedglobal, mod, name) || continue
+        ftype = Base.invoke_in_world(evaluated_world, getglobal, mod, name)
         ftype isa Type && ftype <: Function || continue
         datatype = Base.unwrap_unionall(ftype)
         datatype isa DataType && datatype.name.module === mod && datatype.name.name === name || continue
-        bindings = closure_bindings(datatype.name, world)
+        bindings = closure_bindings(datatype.name, evaluated_world)
         first(bindings) in rebuilt && continue
-        for match in something(Base._methods_by_ftype(Tuple{ftype,Vararg{Any}}, -1, world), ())
+        for match in something(Base._methods_by_ftype(Tuple{ftype,Vararg{Any}}, -1, evaluated_world), ())
             push!(others, (; bindings, method=(match::Core.MethodMatch).method))
         end
     end
