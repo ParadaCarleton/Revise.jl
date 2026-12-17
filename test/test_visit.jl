@@ -2,6 +2,10 @@ module test_visit
 
 using Revise, Test
 
+let binding = GlobalRef(@__MODULE__, :closure_binding_test)
+    @test Revise.refers_to(Expr(:call, identity, binding), Base.IdSet{GlobalRef}([binding]))
+end
+
 function record_invalidations_for_type_deletion(@nospecialize(oldtype::Type))
     reeval_list = IdSet{Union{Method,Type}}()
     handled_types = IdSet{Type}()

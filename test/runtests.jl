@@ -2527,7 +2527,7 @@ end
             try
                 package_directory = joinpath(test_directory, "RedefClosure", "src")
                 mkpath(package_directory)
-                source(fields::String) = """
+                source(fields::AbstractString) = """
                     module RedefClosure
                     struct Part
                         $fields
@@ -2553,9 +2553,10 @@ end
                 sleep(mtimedelay)
                 @eval using RedefClosure
                 sleep(mtimedelay)
-                results() = Base.invokelatest(() -> (RedefClosure.doblock(), RedefClosure.arrow([RedefClosure.make()]),
-                    RedefClosure.keyword(; offset=1), RedefClosure.inner(), RedefClosure.nested()))
-                expected = ([1], [1], [2], 1, [[1]])
+                results() = Base.invokelatest(() -> (; doblock=RedefClosure.doblock(),
+                    arrow=RedefClosure.arrow([RedefClosure.make()]), keyword=RedefClosure.keyword(; offset=1),
+                    inner=RedefClosure.inner(), nested=RedefClosure.nested()))
+                expected = (; doblock=[1], arrow=[1], keyword=[2], inner=1, nested=[[1]])
                 @test results() == expected
                 untouched_method = only(methods(RedefClosure.untouched))
                 # Add a field, remove it, and add it again.

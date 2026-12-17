@@ -34,18 +34,18 @@ Return the binding of the compiler-named function type that `method` belongs to,
 function closure_binding(method::Method)
     ftype = Base.unwrap_unionall((Base.unwrap_unionall(method.sig)::DataType).parameters[1])
     ftype isa DataType && is_compiler_named(ftype.name) || return nothing
-    return (ftype.name.module, ftype.name.name)
+    return GlobalRef(ftype.name.module, ftype.name.name)
 end
 
 """
 Return whether the lowered code of `method` refers to one of `bindings`.
 """
-function refers_to(method::Method, bindings::Set{Tuple{Module,Symbol}})
-    method.module in Iterators.map(first, bindings) && isdefined(method, :source) || return false
+function refers_to(method::Method, bindings::AbstractSet{GlobalRef})
+    any(binding -> binding.mod === method.module, bindings) && isdefined(method, :source) || return false
     return any(statement -> refers_to(statement, bindings), Base.uncompressed_ast(method).code)
 end
-refers_to(@nospecialize(code), bindings::Set{Tuple{Module,Symbol}}) =
-    code isa GlobalRef ? (code.mod, code.name) in bindings :
+refers_to(@nospecialize(code::Any), bindings::AbstractSet{GlobalRef}) =
+    code isa GlobalRef ? code in bindings :
     code isa Expr && any(argument -> refers_to(argument, bindings), code.args)
 
 """
@@ -54,8 +54,8 @@ Return the closures with a method in `reeval_list`, and the closures that build 
 A closure's method has no signature that Revise recorded, so Revise cannot evaluate its
 expression by signature. The caller evaluates the methods that build these closures.
 """
-function closures_to_rebuild(reeval_list, world::UInt)
-    rebuilt = Set{Tuple{Module,Symbol}}()
+function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}}, world::UInt)
+    rebuilt = Set{GlobalRef}()
     for reeval in reeval_list
         reeval isa Method || continue
         binding = closure_binding(reeval)
@@ -63,18 +63,18 @@ function closures_to_rebuild(reeval_list, world::UInt)
     end
     isempty(rebuilt) && return rebuilt
     # A closure can be built inside another closure, so search the other closures until none is added.
-    others = Tuple{Tuple{Module,Symbol},Method}[]
-    for mod in unique(map(first, collect(rebuilt))),
+    others = @NamedTuple{binding::GlobalRef, method::Method}[]
+    for mod in Set(binding.mod for binding in rebuilt),
             name in Base.invoke_in_world(world, Base.unsorted_names, mod; all=true)
         startswith(String(name), '#') && Base.invoke_in_world(world, isdefinedglobal, mod, name) || continue
         ftype = Base.invoke_in_world(world, getglobal, mod, name)
         ftype isa Type || continue
         for match in something(Base._methods_by_ftype(Tuple{ftype,Vararg{Any}}, -1, world), ())
-            push!(others, ((mod, name), (match::Core.MethodMatch).method))
+            push!(others, (; binding=GlobalRef(mod, name), method=(match::Core.MethodMatch).method))
         end
     end
     while true
-        builders = [binding for (binding, method) in others if binding ∉ rebuilt && refers_to(method, rebuilt)]
+        builders = [binding for (; binding, method) in others if binding ∉ rebuilt && refers_to(method, rebuilt)]
         isempty(builders) && return rebuilt
         union!(rebuilt, builders)
     end
