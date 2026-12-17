@@ -26,6 +26,117 @@ function old_methods_with(oldtypename::Core.TypeName, external_tables::AbstractS
 end
 
 """
+Check whether a symbol has a compiler-generated counter.
+Named generic functions also have a `#` prefix on their type names.
+"""
+function is_compiler_named(name::Symbol)
+    spelling = String(name)
+    return startswith(spelling, '#') && last(gensym_base(spelling))
+end
+
+"""
+Return the name of the compiler-generated function type, or `nothing`.
+"""
+function closure_typename(method::Method)
+    ftype = Base.unwrap_unionall((Base.unwrap_unionall(method.sig)::DataType).parameters[1])
+    ftype isa DataType && ftype <: Function && is_compiler_named(ftype.name.name) || return nothing
+    return ftype.name
+end
+
+"""
+Return the type binding and any singleton function binding for a generated function.
+"""
+function closure_bindings(typename::Core.TypeName, world::UInt)
+    mod, name = typename.module, typename.singletonname
+    type_binding = GlobalRef(mod, typename.name)
+    if name !== typename.name && Base.invoke_in_world(world, isdefinedglobal, mod, name) &&
+            typeof(Base.invoke_in_world(world, getglobal, mod, name)) === typename.wrapper
+        return (type_binding, GlobalRef(mod, name))
+    end
+    return (type_binding,)
+end
+
+"""
+Return whether the lowered code of `method` refers to one of `bindings`.
+"""
+function refers_to(method::Method, bindings::AbstractSet{GlobalRef})
+    any(binding -> binding.mod === method.module, bindings) && isdefined(method, :source) || return false
+    return any_global_ref(reference -> reference in bindings, Base.uncompressed_ast(method))
+end
+"""
+Apply `predicate` to global references in lowered code until it returns `true`.
+"""
+function any_global_ref(predicate::F, @nospecialize(code::Any)) where {F}
+    code isa GlobalRef && return predicate(code)
+    code isa Expr && return any(argument -> any_global_ref(predicate, argument), code.args)
+    code isa CodeInfo && return any(statement -> any_global_ref(predicate, statement), code.code)
+    code isa Core.ReturnNode && return isdefined(code, :val) && any_global_ref(predicate, code.val)
+    code isa Core.GotoIfNot && return any_global_ref(predicate, code.cond)
+    return false
+end
+
+"""
+Return bindings of closures with stale signatures and the closures that build them.
+Include closures created during the revision before a dependent type was rebuilt.
+
+A closure's method has no signature that Revise recorded, so Revise cannot evaluate its
+expression by signature. The caller evaluates the methods that build these closures.
+"""
+function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}},
+        replaced_names::AbstractVector{Core.TypeName}, world::UInt, evaluated_world::UInt)
+    rebuilt = Set{GlobalRef}()
+    for reeval in reeval_list
+        reeval isa Method || continue
+        typename = closure_typename(reeval)
+        typename === nothing || union!(rebuilt, closure_bindings(typename, evaluated_world))
+    end
+    if !isempty(replaced_names) && world < evaluated_world
+        global_table = @static isdefinedglobal(Core, :methodtable) ? Core.methodtable : Core.GlobalMethods
+        Base.visit(global_table) do method
+            method.primary_world > world || return
+            any(name -> is_with_oldtypename(method.sig, name), replaced_names) || return
+            typename = closure_typename(method)
+            typename === nothing && return
+            resolve_signature_method(MethodInfoKey(nothing, method.sig), evaluated_world) === method || return
+            union!(rebuilt, closure_bindings(typename, evaluated_world))
+        end
+    end
+    isempty(rebuilt) && return rebuilt
+    # Index each closure body once. Follow references from a stale closure back to its builders.
+    builders = Dict{GlobalRef,Vector{Core.TypeName}}()
+    for mod in Set(binding.mod for binding in rebuilt),
+            name in Base.invoke_in_world(evaluated_world, Base.unsorted_names, mod; all=true)
+        is_compiler_named(name) && Base.invoke_in_world(evaluated_world, isdefinedglobal, mod, name) || continue
+        ftype = Base.invoke_in_world(evaluated_world, getglobal, mod, name)
+        ftype isa Type && ftype <: Function || continue
+        datatype = Base.unwrap_unionall(ftype)
+        datatype isa DataType && datatype.name.module === mod && datatype.name.name === name || continue
+        GlobalRef(mod, name) in rebuilt && continue
+        for match in something(Base._methods_by_ftype(Tuple{ftype,Vararg{Any}}, -1, evaluated_world), ())
+            method = (match::Core.MethodMatch).method
+            isdefined(method, :source) || continue
+            any_global_ref(Base.uncompressed_ast(method)) do reference
+                if reference.mod === mod && is_compiler_named(reference.name)
+                    push!(get!(() -> Core.TypeName[], builders, reference), datatype.name)
+                end
+                return false
+            end
+        end
+    end
+    pending = collect(rebuilt)
+    while !isempty(pending)
+        for typename in get(builders, pop!(pending), ())
+            for binding in closure_bindings(typename, evaluated_world)
+                binding in rebuilt && continue
+                push!(rebuilt, binding)
+                push!(pending, binding)
+            end
+        end
+    end
+    return rebuilt
+end
+
+"""
 Find canonical type bindings in loaded modules at `world`.
 Scan module names once for all types.
 """

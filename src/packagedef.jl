@@ -1880,6 +1880,8 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
     superseded_typenames = find_superseded_types!(replaced_names, reeval_typenames, evaluated_world)
     superseded_names = view(replaced_names, (original_name_count + 1):length(replaced_names))
 
+    closures = closures_to_rebuild(reeval_list, replaced_names, world, evaluated_world)
+
     # N.B. This traverse could become expensive when Revise tracked code becomes large
     # We could optimize this part by preparing a `CodeTracking.ex_info` cache that incorporates
     # type information as well as index information to `pkgdatas` into the `CodeTracking.method_info` cache,
@@ -1898,10 +1900,12 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                             if method !== nothing && method.primary_world <= world
                                 # A recorded overlay can name a table outside the binding scan.
                                 type_names = key.mt === nothing ? superseded_names : replaced_names
-                                method in reeval_list || any(name -> is_with_oldtypename(key.sig, name), type_names) || continue
-                            elseif method === nothing || !any(name -> is_with_oldtypename(key.sig, name), replaced_names)
+                                method in reeval_list || any(name -> is_with_oldtypename(key.sig, name), type_names) ||
+                                    refers_to(method, closures) || continue
+                            elseif method === nothing || !(any(name -> is_with_oldtypename(key.sig, name), replaced_names) ||
+                                    refers_to(method, closures))
                                 method = resolve_signature_method(key, world)
-                                method !== nothing && method in reeval_list || continue
+                                method !== nothing && (method in reeval_list || refers_to(method, closures)) || continue
                             end
                             push!(reeval_infos, ReevalInfo(method, mod, exs_infos, rex, pkgdata, file))
                         else exinfo::TypeInfo

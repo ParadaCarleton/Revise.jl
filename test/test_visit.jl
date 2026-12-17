@@ -2,6 +2,28 @@ module test_visit
 
 using Revise, Test
 
+let binding = GlobalRef(@__MODULE__, :closure_binding_test)
+    matches(reference::GlobalRef) = reference === binding
+    @test Revise.any_global_ref(matches, Expr(:call, identity, binding))
+    @test Revise.any_global_ref(matches, Core.ReturnNode(binding))
+    @test !Revise.any_global_ref(matches, Core.ReturnNode())
+end
+
+ordinary_builder() = part -> part
+let ordinary_method = only(methods(ordinary_builder)), closure_method = only(methods(ordinary_builder())),
+        world = Base.get_world_counter()
+    @test isnothing(Revise.closure_typename(ordinary_method))
+    @test Revise.closure_typename(closure_method) isa Core.TypeName
+    @test isempty(Revise.closures_to_rebuild(Base.IdSet{Method}([ordinary_method]), Core.TypeName[], world, world))
+end
+
+keyword_builder(; offset=1) = part -> part + offset
+let wrapper = only(methods(keyword_builder)), closure_method = only(methods(keyword_builder())),
+        world = Base.get_world_counter()
+    rebuilt = Revise.closures_to_rebuild(Base.IdSet{Method}([closure_method]), Core.TypeName[], world, world)
+    @test Revise.refers_to(wrapper, rebuilt)
+end
+
 function record_invalidations_for_type_deletion(@nospecialize(oldtype::Type))
     reeval_list = IdSet{Union{Method,Type}}()
     handled_types = IdSet{Type}()

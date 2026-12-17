@@ -2519,6 +2519,69 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("Struct redefinition with closures")
+        @testset "Struct redefinition with closures" begin
+            # A closure's argument annotation can name a struct that the signature of the
+            # enclosing function does not. Revise must evaluate the enclosing function again.
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "RedefClosure", "src")
+                mkpath(package_directory)
+                source(fields::AbstractString; new_factory::Bool=false) = """
+                    module RedefClosure
+                    struct Part
+                        $fields
+                    end
+                    struct Envelope
+                        part::Part
+                    end
+                    $(new_factory ? "factory() = (envelope::Envelope) -> envelope.part.x" : "")
+                    make() = Part($(join(1:count("::", fields), ", ")))
+                    doblock() = map([make()]) do part::Part
+                        part.x
+                    end
+                    arrow(parts) = map((part::Part) -> part.x, parts)
+                    keyword(; offset=0) = map((part::Part) -> part.x + offset, [make()])
+                    function inner()
+                        read(part::Part) = part.x
+                        return read(make())
+                    end
+                    nested() = map([1]) do _
+                        build() = map((part::Part) -> part.x, [make()])
+                        build()
+                    end
+                    untouched(number::Int) = map(other -> other + number, [1])
+                    end
+                    """
+                filename = joinpath(package_directory, "RedefClosure.jl")
+                write(filename, source("x::Int"))
+                sleep(mtimedelay)
+                @eval using RedefClosure
+                sleep(mtimedelay)
+                results() = Base.invokelatest(() -> (; doblock=RedefClosure.doblock(),
+                    arrow=RedefClosure.arrow([RedefClosure.make()]), keyword=RedefClosure.keyword(; offset=1),
+                    inner=RedefClosure.inner(), nested=RedefClosure.nested()))
+                expected = (; doblock=[1], arrow=[1], keyword=[2], inner=1, nested=[[1]])
+                @test results() == expected
+                untouched_method = only(methods(RedefClosure.untouched))
+                # Add a field, remove it, and add it again.
+                for fields in ("x::Int; y::Int", "x::Int", "x::Int; y::Int")
+                    previous_nested_method = only(methods(RedefClosure.nested))
+                    write(filename, source(fields; new_factory=true))
+                    @yry()
+                    @test results() == expected
+                    @test Base.invokelatest(() -> RedefClosure.factory()(RedefClosure.Envelope(RedefClosure.make()))) == 1
+                    @test only(methods(RedefClosure.nested)) !== previous_nested_method
+                    @test only(methods(RedefClosure.untouched)) === untouched_method
+                    @test isempty(Revise.queue_errors)
+                end
+            finally
+                rm_precompile("RedefClosure")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("Struct redefinition with indirect overlay table")
         @testset "Struct redefinition with indirect overlay table" begin
             test_directory = newtestdir()
