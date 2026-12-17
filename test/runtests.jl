@@ -4822,6 +4822,46 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("retry updates assignments evaluated before the retry")
+        @testset "retry updates assignments evaluated before the retry" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "RetryUpdatesAssignments", "src")
+                mkpath(package_directory)
+                write(joinpath(package_directory, "RetryUpdatesAssignments.jl"), """
+                    module RetryUpdatesAssignments
+                    include("settings.jl")
+                    include("readers.jl")
+                    end
+                    """)
+                settings_file = joinpath(package_directory, "settings.jl")
+                readers_file = joinpath(package_directory, "readers.jl")
+                write(settings_file, """
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    const SEED = 1
+                    """)
+                write(readers_file, "seed() = SEED\n")
+                sleep(mtimedelay)
+                @eval using RetryUpdatesAssignments
+                sleep(mtimedelay)
+                write(settings_file, """
+                    struct Grid; points::Int32; end
+                    const DEFAULT = Grid(1)
+                    const TIMED = Ref{Grid}(DEFAULT)
+                    const SEED = 2
+                    """)
+                write(readers_file, "seed() = SEED\nconst CAPTURED = Val(SEED)\n")
+                @yry(files=(settings_file, readers_file))
+                @test isempty(Revise.queue_errors)
+                @test Base.invokelatest(() -> RetryUpdatesAssignments.CAPTURED) === Val(2)
+            finally
+                rm_precompile("RetryUpdatesAssignments")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("a failure that outlasts the second revision")
         @testset "a failure that outlasts the second revision" begin
             test_directory = newtestdir()

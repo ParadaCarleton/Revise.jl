@@ -2186,8 +2186,8 @@ RevisionPass(revision_errors, reeval_list, handled_types, world, predictions, th
     function reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::AbstractSet{<:Type},
             world::UInt, evaluated_world::UInt, worker_ps::AbstractVector;
-            pass::Union{Nothing,RevisionPass}=nothing)
-        fresh = fresh_expressions(parsed)
+            pass::Union{Nothing,RevisionPass}=nothing,
+            fresh::AbstractSet{Tuple{Module,RelocatableExpr}}=fresh_expressions(parsed))
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         # Only a redefined type or a new assignment changes a global that other source reads.
         isempty(handled_types) && !any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh) &&
@@ -2240,7 +2240,8 @@ RevisionPass(revision_errors, reeval_list, handled_types, world, predictions, th
 else
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
-            ::UInt, ::UInt, ::AbstractVector; pass = nothing) =
+            ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
+            fresh::AbstractSet{Tuple{Module,RelocatableExpr}}=Set{Tuple{Module,RelocatableExpr}}()) =
         revision_errors
 end
 
@@ -2786,11 +2787,13 @@ function finish_worklist!(pass::RevisionPass, stored::AbstractDict{RevisionEntry
         parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, worker_ps::AbstractVector)
     retry = !pass.interrupt && Base.get_world_counter() > evaluated_world
     while retry && any(entry -> !isempty(entry.pending), pass.worklist)
+        fresh = fresh_expressions(parsed)
+        filter!(location -> is_waiting(pass, location...), fresh)
         before = Base.get_world_counter()
         retry = evaluate_rounds!(pass)
         foreach(entry -> show_live!(entry, pass.dropped), keys(stored))
         retry && __bpart__[] && reeval_dependent_assignments!(pass.revision_errors, parsed, pass.handled_types,
-            before, Base.get_world_counter(), worker_ps; pass)
+            before, Base.get_world_counter(), worker_ps; pass, fresh)
     end
     foreach(((entry, old),) -> restore!(entry, old), collect(stored))
     foreach(entry -> record_entry!(pass, entry), pass.worklist)
