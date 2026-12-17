@@ -1896,7 +1896,9 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                             method = resolve_signature_method(key, evaluated_world)
                             # A new method can retain a replaced type even when its signature also existed at `world`.
                             if method !== nothing && method.primary_world <= world
-                                method in reeval_list || any(name -> is_with_oldtypename(key.sig, name), superseded_names) || continue
+                                # A recorded overlay can name a table outside the binding scan.
+                                type_names = key.mt === nothing ? superseded_names : replaced_names
+                                method in reeval_list || any(name -> is_with_oldtypename(key.sig, name), type_names) || continue
                             elseif method === nothing || !any(name -> is_with_oldtypename(key.sig, name), replaced_names)
                                 method = resolve_signature_method(key, world)
                                 method !== nothing && method in reeval_list || continue
