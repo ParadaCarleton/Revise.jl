@@ -104,6 +104,8 @@ Revise.remove_callback
 Revise.revise_file_now
 Revise.redefine_bindings!
 Revise.old_methods_with
+Revise.old_types_with
+Revise.all_named_types
 Revise.named_types_and_tables
 Revise.find_superseded_types!
 Revise.type_depends_on_names
