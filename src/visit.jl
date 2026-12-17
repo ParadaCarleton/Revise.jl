@@ -64,7 +64,8 @@ function closures_to_rebuild(reeval_list, world::UInt)
     isempty(rebuilt) && return rebuilt
     # A closure can be built inside another closure, so search the other closures until none is added.
     others = Tuple{Tuple{Module,Symbol},Method}[]
-    for mod in unique(map(first, collect(rebuilt))), name in names(mod; all=true)
+    for mod in unique(map(first, collect(rebuilt))),
+            name in Base.invoke_in_world(world, Base.unsorted_names, mod; all=true)
         startswith(String(name), '#') && Base.invoke_in_world(world, isdefinedglobal, mod, name) || continue
         ftype = Base.invoke_in_world(world, getglobal, mod, name)
         ftype isa Type || continue

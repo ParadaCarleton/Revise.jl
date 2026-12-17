@@ -2560,9 +2560,11 @@ end
                 untouched_method = only(methods(RedefClosure.untouched))
                 # Add a field, remove it, and add it again.
                 for fields in ("x::Int; y::Int", "x::Int", "x::Int; y::Int")
+                    previous_nested_method = only(methods(RedefClosure.nested))
                     write(filename, source(fields))
                     @yry()
                     @test results() == expected
+                    @test only(methods(RedefClosure.nested)) !== previous_nested_method
                     @test only(methods(RedefClosure.untouched)) === untouched_method
                     @test isempty(Revise.queue_errors)
                 end
