@@ -4859,14 +4859,16 @@ end
     end
 
     if Revise.__bpart__[] && do_test("failed dependency replay during worklist retry")
-        @testset "failed dependency replay during worklist retry" begin
+        @testset "failed dependency replay during worklist retry (checked first = $first)" for first in (false, true)
+            # With `first`, `CHECKED` runs before the failing new line, so its failed replay drops a line that ran.
             test_directory = newtestdir()
+            name = "FailedDependencyReplay$(Int(first))"
             try
-                package_directory = joinpath(test_directory, "FailedDependencyReplay", "src")
+                package_directory = joinpath(test_directory, name, "src")
                 mkpath(package_directory)
-                source_file = joinpath(package_directory, "FailedDependencyReplay.jl")
+                source_file = joinpath(package_directory, "$name.jl")
                 source_code = """
-                    module FailedDependencyReplay
+                    module $name
                     struct Grid; points::Int; end
                     const DEFAULT = Grid(1)
                     const CHECKED = (fieldtype(Grid, :points) === Int || error("unsupported point type"); Grid(2))
@@ -4874,20 +4876,25 @@ end
                     """
                 write(source_file, source_code)
                 sleep(mtimedelay)
-                @eval using FailedDependencyReplay
+                @eval using $(Symbol(name))
                 sleep(mtimedelay)
                 revised_source = replace(source_code,
                     "points::Int; end" => "points::Int32; end",
-                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
+                    first ?
+                        "Grid(2))\n" => "Grid(2))\nconst TIMED = Ref{Grid}(DEFAULT)\n" :
+                        "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
                 write(source_file, revised_source)
                 @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") yry()
-                @test Base.invokelatest(() -> FailedDependencyReplay.TIMED[] === FailedDependencyReplay.DEFAULT)
-                pkgdata = Revise.pkgdatas[Base.PkgId(FailedDependencyReplay)]
+                @test Base.invokelatest(() -> (package = getglobal(Main, Symbol(name)); package.TIMED[] === package.DEFAULT))
+                pkgdata = Revise.pkgdatas[Base.PkgId(Base.invokelatest(getglobal, Main, Symbol(name)))]
                 file = only(Revise.srcfiles(pkgdata))
+                @test haskey(Revise.queue_errors, (pkgdata, file))
+                # A retry must evaluate `CHECKED` again and report it again.
+                @test_logs (:error, r"Failed to revise") match_mode=:any Revise.retry()
                 @test haskey(Revise.queue_errors, (pkgdata, file))
                 pop!(Revise.queue_errors, (pkgdata, file), nothing)
             finally
-                rm_precompile("FailedDependencyReplay")
+                rm_precompile(name)
                 pop!(LOAD_PATH)
             end
         end
