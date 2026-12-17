@@ -35,12 +35,25 @@ function is_compiler_named(name::Symbol)
 end
 
 """
-Return the binding of the compiler-named function type that `method` belongs to, or `nothing`.
+Return the name of the compiler-generated function type, or `nothing`.
 """
-function closure_binding(method::Method)
+function closure_typename(method::Method)
     ftype = Base.unwrap_unionall((Base.unwrap_unionall(method.sig)::DataType).parameters[1])
     ftype isa DataType && ftype <: Function && is_compiler_named(ftype.name.name) || return nothing
-    return GlobalRef(ftype.name.module, ftype.name.name)
+    return ftype.name
+end
+
+"""
+Return the type binding and any singleton function binding for a generated function.
+"""
+function closure_bindings(typename::Core.TypeName, world::UInt)
+    mod, name = typename.module, typename.singletonname
+    type_binding = GlobalRef(mod, typename.name)
+    if name !== typename.name && Base.invoke_in_world(world, isdefinedglobal, mod, name) &&
+            typeof(Base.invoke_in_world(world, getglobal, mod, name)) === typename.wrapper
+        return (type_binding, GlobalRef(mod, name))
+    end
+    return (type_binding,)
 end
 
 """
@@ -64,25 +77,31 @@ function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}}, wor
     rebuilt = Set{GlobalRef}()
     for reeval in reeval_list
         reeval isa Method || continue
-        binding = closure_binding(reeval)
-        binding === nothing || push!(rebuilt, binding)
+        typename = closure_typename(reeval)
+        typename === nothing || union!(rebuilt, closure_bindings(typename, world))
     end
     isempty(rebuilt) && return rebuilt
     # A closure can be built inside another closure, so search the other closures until none is added.
-    others = @NamedTuple{binding::GlobalRef, method::Method}[]
+    others = @NamedTuple{bindings::Union{Tuple{GlobalRef},Tuple{GlobalRef,GlobalRef}}, method::Method}[]
     for mod in Set(binding.mod for binding in rebuilt),
             name in Base.invoke_in_world(world, Base.unsorted_names, mod; all=true)
         is_compiler_named(name) && Base.invoke_in_world(world, isdefinedglobal, mod, name) || continue
         ftype = Base.invoke_in_world(world, getglobal, mod, name)
         ftype isa Type && ftype <: Function || continue
+        datatype = Base.unwrap_unionall(ftype)
+        datatype isa DataType && datatype.name.module === mod && datatype.name.name === name || continue
+        bindings = closure_bindings(datatype.name, world)
+        first(bindings) in rebuilt && continue
         for match in something(Base._methods_by_ftype(Tuple{ftype,Vararg{Any}}, -1, world), ())
-            push!(others, (; binding=GlobalRef(mod, name), method=(match::Core.MethodMatch).method))
+            push!(others, (; bindings, method=(match::Core.MethodMatch).method))
         end
     end
     while true
-        builders = [binding for (; binding, method) in others if binding ∉ rebuilt && refers_to(method, rebuilt)]
+        builders = [bindings for (; bindings, method) in others if first(bindings) ∉ rebuilt && refers_to(method, rebuilt)]
         isempty(builders) && return rebuilt
-        union!(rebuilt, builders)
+        for bindings in builders
+            union!(rebuilt, bindings)
+        end
     end
 end
 

@@ -8,9 +8,15 @@ end
 
 ordinary_builder() = part -> part
 let ordinary_method = only(methods(ordinary_builder)), closure_method = only(methods(ordinary_builder()))
-    @test isnothing(Revise.closure_binding(ordinary_method))
-    @test Revise.closure_binding(closure_method) isa GlobalRef
+    @test isnothing(Revise.closure_typename(ordinary_method))
+    @test Revise.closure_typename(closure_method) isa Core.TypeName
     @test isempty(Revise.closures_to_rebuild(Base.IdSet{Method}([ordinary_method]), Base.get_world_counter()))
+end
+
+keyword_builder(; offset=1) = part -> part + offset
+let wrapper = only(methods(keyword_builder)), closure_method = only(methods(keyword_builder()))
+    rebuilt = Revise.closures_to_rebuild(Base.IdSet{Method}([closure_method]), Base.get_world_counter())
+    @test Revise.refers_to(wrapper, rebuilt)
 end
 
 function record_invalidations_for_type_deletion(@nospecialize(oldtype::Type))
