@@ -4789,7 +4789,7 @@ end
                 @eval using $(Symbol(name))
                 sleep(mtimedelay)
                 revised_source = replace(source_code,
-                    "points::Int; end" => "points::Int32; end",
+                    "points::Int; end" => "points::Int16; end",
                     "const REPLACED = Grid(2)\nconst REMOVED = Grid(3)\n" => """
                         const REPLACED = Grid(4)
                         const COPIED = identity(DEFAULT)
@@ -4811,10 +4811,10 @@ end
                 @test get_binding(:TIMED)[] === get_binding(:DEFAULT)
                 @test get_binding(:TIMED_BUILT)[] === get_binding(:BUILT)
                 @test get_binding(:COPIED) === get_binding(:DEFAULT)
-                @test get_binding(:REPLACED).points === Int32(4)
+                @test get_binding(:REPLACED).points === Int16(4)
                 @test get_binding(:SECOND) === Val(2)
                 @test !Base.invokelatest(isdefinedglobal, package, :REMOVED)
-                @test Base.invokelatest(get_binding(:sweeps), get_binding(:TIMED)) === Int32(1)
+                @test Base.invokelatest(get_binding(:sweeps), get_binding(:TIMED)) === Int16(1)
             finally
                 rm_precompile("StaleConstRead$(Int(throw))")
                 pop!(LOAD_PATH)
@@ -4848,7 +4848,7 @@ end
                 @eval using RetryUpdatesAssignments
                 sleep(mtimedelay)
                 write(settings_file, """
-                    struct Grid; points::Int32; end
+                    struct Grid; points::Int16; end
                     const DEFAULT = Grid(1)
                     const TIMED = Ref{Grid}(DEFAULT)
                     const SEED = 2
@@ -4884,14 +4884,14 @@ end
                 sleep(mtimedelay)
                 @eval using StillFailing
                 sleep(mtimedelay)
-                revised_source = replace(source_code, "points::Int; end" => "points::Int32; end",
+                revised_source = replace(source_code, "points::Int; end" => "points::Int16; end",
                     "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst BROKEN = error(\"broken for good\")\n")
                 write(source_file, revised_source)
                 sleep(mtimedelay)
                 @test_throws Revise.ReviseEvalException Revise.revise(; throw=true)
                 # The failing file must not put the old `Grid` back.
-                @test Base.invokelatest(() -> fieldtype(StillFailing.Grid, :points)) === Int32
-                @test Base.invokelatest(() -> StillFailing.DEFAULT.points) === Int32(1)
+                @test Base.invokelatest(() -> fieldtype(StillFailing.Grid, :points)) === Int16
+                @test Base.invokelatest(() -> StillFailing.DEFAULT.points) === Int16(1)
                 pkgdata = Revise.pkgdatas[Base.PkgId(StillFailing)]
                 pkgfile = (pkgdata, only(Revise.srcfiles(pkgdata)))
                 @test pkgfile in Revise.revision_queue
@@ -4924,7 +4924,7 @@ end
                 @eval using $(Symbol(name))
                 sleep(mtimedelay)
                 revised_source = replace(source_code,
-                    "points::Int; end" => "points::Int32; end",
+                    "points::Int; end" => "points::Int16; end",
                     first ?
                         "Grid(2))\n" => "Grid(2))\nconst TIMED = Ref{Grid}(DEFAULT)\n" :
                         "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
@@ -4958,7 +4958,7 @@ end
                     const DEFAULT = Grid(1)
                     const INTERRUPTED = Ref(false)
                     const CHECKED = begin
-                        if fieldtype(Grid, :points) === Int32 && !INTERRUPTED[]
+                        if fieldtype(Grid, :points) === Int16 && !INTERRUPTED[]
                             INTERRUPTED[] = true
                             throw(InterruptException())
                         end
@@ -4971,7 +4971,7 @@ end
                 @eval using InterruptedDependencyReplay
                 sleep(mtimedelay)
                 revised_source = replace(source_code,
-                    "points::Int; end" => "points::Int32; end",
+                    "points::Int; end" => "points::Int16; end",
                     "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
                 write(source_file, revised_source)
                 @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") yry()
