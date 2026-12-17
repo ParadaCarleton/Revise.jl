@@ -127,6 +127,8 @@ Revise.cache_snapshot_is_valid
 Revise.cached_source_is_current
 Revise.include_targets
 Revise.maybe_add_includes_to_pkgdata!
+Revise.RevisionEntry
+Revise.RevisionPass
 Revise.evaluate_rounds!
 Revise.record_entry!
 Revise.is_waiting
