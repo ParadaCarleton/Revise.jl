@@ -2660,14 +2660,12 @@ function evaluate_entry!(pass::RevisionPass, entry::RevisionEntry, p::Int)
     return progress
 end
 
-# Evaluate every entry of the worklist. An expression can fail because it uses a
+# Try every pending expression of the worklist. An expression can fail because it uses a
 # definition that a file later in the worklist supplies in this same pass (all
 # deletions precede evaluation, so nothing is lost by waiting); after a round in which
 # some expression succeeded, the failed expressions are tried again. Rounds end when
-# one makes no progress. Only then are the results recorded: the stored expressions
-# and `queue_errors` for files whose expressions all succeeded, and the errors of the
-# rest.
-function evaluate_worklist!(pass::RevisionPass)
+# one makes no progress.
+function evaluate_rounds!(pass::RevisionPass)
     worklist = pass.worklist
     progress = true
     while progress && !pass.interrupt
@@ -2684,27 +2682,52 @@ function evaluate_worklist!(pass::RevisionPass)
         end
         all(entry -> isempty(entry.pending), worklist) && break
     end
-    for entry in worklist
-        (; pkgdata, file, idx, pending, err) = entry
-        mod_exs_infos_new = entry.mod_exs_infos
-        fi = fileinfo(pkgdata, idx)
-        if isempty(pending) || isa(err, LoweringException)   # fix #877
-            pkgdata.fileinfos[idx] = FileInfo(mod_exs_infos_new, fi)
-        end
-        if isempty(pending)
-            realias_orphaned_bindings!(mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
-            delete!(queue_errors, (pkgdata, file))
-        else
-            pass.throw && Base.throw(err)
-            push!(pass.revision_errors, (pkgdata, file))
-            queue_errors[(pkgdata, file)] = (err, entry.bt)
-        end
+    return nothing
+end
+
+# Store the expressions of a file, and its `queue_errors` entry or lack of one.
+function record_entry!(pass::RevisionPass, entry::RevisionEntry)
+    (; pkgdata, file, idx, pending, err) = entry
+    mod_exs_infos_new = entry.mod_exs_infos
+    fi = fileinfo(pkgdata, idx)
+    if isempty(pending) || isa(err, LoweringException)   # fix #877
+        pkgdata.fileinfos[idx] = FileInfo(mod_exs_infos_new, fi)
     end
-    for entry in worklist
+    if isempty(pending)
+        realias_orphaned_bindings!(mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
+        delete!(queue_errors, (pkgdata, file))
+    else
+        pass.throw && Base.throw(err)
+        push!(pass.revision_errors, (pkgdata, file))
+        queue_errors[(pkgdata, file)] = (err, entry.bt)
+    end
+    return nothing
+end
+
+# Evaluate every entry of the worklist, then record the results. An expression can also
+# fail because it reads a constant that still holds a value of a replaced type, so
+# `reeval_stale(evaluated_world)` recomputes such constants before the failures are tried
+# once more. Return the world whose bindings the unchanged assignments are current with.
+function evaluate_worklist!(reeval_stale, pass::RevisionPass)
+    evaluate_rounds!(pass)
+    current_world = pass.world
+    if !pass.interrupt && !all(entry -> isempty(entry.pending), pass.worklist)
+        # `reeval_stale` reads the stored expressions, so store the finished files first.
+        for entry in pass.worklist
+            isempty(entry.pending) && record_entry!(pass, entry)
+        end
+        filter!(entry -> !isempty(entry.pending), pass.worklist)
+        evaluated_world = Base.get_world_counter()
+        reeval_stale(evaluated_world)
+        current_world = Base.get_world_counter()
+        current_world > evaluated_world && evaluate_rounds!(pass)
+    end
+    foreach(entry -> record_entry!(pass, entry), pass.worklist)
+    for entry in pass.worklist
         (isempty(entry.pending) || entry.err === nothing) && continue
         throw_deferred(entry.err, entry.bt)
     end
-    return nothing
+    return current_world
 end
 
 """
@@ -2868,7 +2891,10 @@ function _revise(; throw::Bool=false)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
-        evaluate_worklist!(pass)
+        current_world = evaluate_worklist!(pass) do evaluated_world
+            __bpart__[] &&
+                reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps)
+        end
         evaluated_world = Base.get_world_counter()
         interrupt |= pass.interrupt
 
@@ -2904,7 +2930,7 @@ function _revise(; throw::Bool=false)
         end
         # Assignments whose unchanged source reads a struct or constant redefined above.
         __bpart__[] && !isempty(finished) &&
-            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps)
+            reeval_dependent_assignments!(revision_errors, parsed, handled_types, current_world, evaluated_world, worker_ps)
 
         # Error handling
         if interrupt

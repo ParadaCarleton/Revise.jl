@@ -4763,6 +4763,39 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("new assignment reads a stale constant")
+        @testset "new assignment reads a stale constant" begin
+            # `TIMED` is new, so it evaluates before `DEFAULT`, whose unchanged text reads the redefined `Grid`.
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "StaleConstRead", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "StaleConstRead.jl")
+                source_code = """
+                    module StaleConstRead
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using StaleConstRead
+                sleep(mtimedelay)
+                revised_source = replace(source_code,
+                    "points::Int; end" => "points::Int32; end",
+                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Union{Nothing,Grid}}(DEFAULT)\nsweeps(::typeof(TIMED)) = TIMED[].points\n")
+                write(source_file, revised_source)
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test Base.invokelatest(() -> StaleConstRead.TIMED[] === StaleConstRead.DEFAULT)
+                @test Base.invokelatest(() -> StaleConstRead.sweeps(StaleConstRead.TIMED)) === Int32(1)
+            finally
+                rm_precompile("StaleConstRead")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     do_test("dependent re-evaluation inputs") && @testset "dependent re-evaluation inputs" begin
         revision_errors = Tuple{Revise.PkgData,String}[]
         parsed_revisions = Tuple{Revise.PkgData,String,Int,Any,Revise.ModuleExprsInfos,Bool}[]
