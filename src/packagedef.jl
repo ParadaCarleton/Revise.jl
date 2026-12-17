@@ -1100,7 +1100,7 @@ function clear_method_tracking!(key::MethodInfoKey, method::Method)
 end
 
 function handle_type_deletion!(
-        typeinfo::TypeInfo, reeval_list::IdSet{Union{Method,Type}}, handled_types::IdSet{Type}, world::UInt
+        typeinfo::TypeInfo, reeval_list::AbstractSet{Union{Method,Type}}, handled_types::AbstractSet{Type}, world::UInt
     )
     oldtypename = typeinfo.typname
     with_logger(_debug_logger) do
@@ -1116,8 +1116,8 @@ function handle_type_deletion!(
 end
 
 function record_invalidations_for_type_deletion!(
-        @nospecialize(oldtype::Type), reeval_list::IdSet{Union{Method,Type}}, handled_types::IdSet{Type},
-        alltypes::Base.IdSet{Type}, external_tables::Base.IdSet{Core.MethodTable}
+        @nospecialize(oldtype::Type), reeval_list::AbstractSet{Union{Method,Type}}, handled_types::AbstractSet{Type},
+        alltypes::AbstractSet{<:Type}, external_tables::AbstractSet{Core.MethodTable}
     )
     push!(handled_types, oldtype)
 
