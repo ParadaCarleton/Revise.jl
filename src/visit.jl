@@ -61,11 +61,19 @@ Return whether the lowered code of `method` refers to one of `bindings`.
 """
 function refers_to(method::Method, bindings::AbstractSet{GlobalRef})
     any(binding -> binding.mod === method.module, bindings) && isdefined(method, :source) || return false
-    return any(statement -> refers_to(statement, bindings), Base.uncompressed_ast(method).code)
+    return any_global_ref(reference -> reference in bindings, Base.uncompressed_ast(method))
 end
-refers_to(@nospecialize(code::Any), bindings::AbstractSet{GlobalRef}) =
-    code isa GlobalRef ? code in bindings :
-    code isa Expr && any(argument -> refers_to(argument, bindings), code.args)
+"""
+Apply `predicate` to global references in lowered code until it returns `true`.
+"""
+function any_global_ref(predicate::F, @nospecialize(code::Any)) where {F}
+    code isa GlobalRef && return predicate(code)
+    code isa Expr && return any(argument -> any_global_ref(predicate, argument), code.args)
+    code isa CodeInfo && return any(statement -> any_global_ref(predicate, statement), code.code)
+    code isa Core.ReturnNode && return isdefined(code, :val) && any_global_ref(predicate, code.val)
+    code isa Core.GotoIfNot && return any_global_ref(predicate, code.cond)
+    return false
+end
 
 """
 Return bindings of closures with stale signatures and the closures that build them.
@@ -94,8 +102,8 @@ function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}},
         end
     end
     isempty(rebuilt) && return rebuilt
-    # A closure can be built inside another closure, so search the other closures until none is added.
-    others = @NamedTuple{bindings::Union{Tuple{GlobalRef},Tuple{GlobalRef,GlobalRef}}, method::Method}[]
+    # Index each closure body once. Follow references from a stale closure back to its builders.
+    builders = Dict{GlobalRef,Vector{Core.TypeName}}()
     for mod in Set(binding.mod for binding in rebuilt),
             name in Base.invoke_in_world(evaluated_world, Base.unsorted_names, mod; all=true)
         is_compiler_named(name) && Base.invoke_in_world(evaluated_world, isdefinedglobal, mod, name) || continue
@@ -103,19 +111,29 @@ function closures_to_rebuild(reeval_list::AbstractSet{<:Union{Method,Type}},
         ftype isa Type && ftype <: Function || continue
         datatype = Base.unwrap_unionall(ftype)
         datatype isa DataType && datatype.name.module === mod && datatype.name.name === name || continue
-        bindings = closure_bindings(datatype.name, evaluated_world)
-        first(bindings) in rebuilt && continue
+        GlobalRef(mod, name) in rebuilt && continue
         for match in something(Base._methods_by_ftype(Tuple{ftype,Vararg{Any}}, -1, evaluated_world), ())
-            push!(others, (; bindings, method=(match::Core.MethodMatch).method))
+            method = (match::Core.MethodMatch).method
+            isdefined(method, :source) || continue
+            any_global_ref(Base.uncompressed_ast(method)) do reference
+                if reference.mod === mod && is_compiler_named(reference.name)
+                    push!(get!(() -> Core.TypeName[], builders, reference), datatype.name)
+                end
+                return false
+            end
         end
     end
-    while true
-        builders = [bindings for (; bindings, method) in others if first(bindings) ∉ rebuilt && refers_to(method, rebuilt)]
-        isempty(builders) && return rebuilt
-        for bindings in builders
-            union!(rebuilt, bindings)
+    pending = collect(rebuilt)
+    while !isempty(pending)
+        for typename in get(builders, pop!(pending), ())
+            for binding in closure_bindings(typename, evaluated_world)
+                binding in rebuilt && continue
+                push!(rebuilt, binding)
+                push!(pending, binding)
+            end
         end
     end
+    return rebuilt
 end
 
 """

@@ -3,7 +3,10 @@ module test_visit
 using Revise, Test
 
 let binding = GlobalRef(@__MODULE__, :closure_binding_test)
-    @test Revise.refers_to(Expr(:call, identity, binding), Base.IdSet{GlobalRef}([binding]))
+    matches(reference::GlobalRef) = reference === binding
+    @test Revise.any_global_ref(matches, Expr(:call, identity, binding))
+    @test Revise.any_global_ref(matches, Core.ReturnNode(binding))
+    @test !Revise.any_global_ref(matches, Core.ReturnNode())
 end
 
 ordinary_builder() = part -> part

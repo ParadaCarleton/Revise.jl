@@ -2547,7 +2547,8 @@ end
                         return read(make())
                     end
                     nested() = map([1]) do _
-                        map((part::Part) -> part.x, [make()])
+                        build() = map((part::Part) -> part.x, [make()])
+                        build()
                     end
                     untouched(number::Int) = map(other -> other + number, [1])
                     end
