@@ -127,6 +127,15 @@ Revise.cache_snapshot_is_valid
 Revise.cached_source_is_current
 Revise.include_targets
 Revise.maybe_add_includes_to_pkgdata!
+Revise.RevisionEntry
+Revise.RevisionPass
+Revise.evaluate_rounds!
+Revise.record_entry!
+Revise.is_waiting
+Revise.restore!
+Revise.show_live!
+Revise.evaluate_worklist!
+Revise.finish_worklist!
 ```
 
 Revise pins its own method dispatch to the world age captured at initialization, so that

@@ -4763,12 +4763,243 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("new assignment reads a stale constant")
+        @testset "new assignment reads a stale constant (throw = $throw)" for throw in (false, true)
+            # New lines evaluate before the dependents of the redefined `Grid` are recomputed.
+            test_directory = newtestdir()
+            try
+                name = "StaleConstRead$(Int(throw))"
+                package_directory = joinpath(test_directory, name, "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "$name.jl")
+                source_code = """
+                    module $name
+                    struct Grid; points::Int; end
+                    build(::Type{Grid}) = Grid(5)
+                    const DEFAULT = Grid(1)
+                    const BUILT = build(Grid)
+                    const REPLACED = Grid(2)
+                    const REMOVED = Grid(3)
+                    const SEED = 1
+                    const DERIVED = Val(SEED)
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using $(Symbol(name))
+                sleep(mtimedelay)
+                revised_source = replace(source_code,
+                    "points::Int; end" => "points::Int16; end",
+                    "const REPLACED = Grid(2)\nconst REMOVED = Grid(3)\n" => """
+                        const REPLACED = Grid(4)
+                        const COPIED = identity(DEFAULT)
+                        const TIMED = Ref{Union{Nothing,Grid}}(DEFAULT)
+                        const TIMED_BUILT = Ref{Grid}(BUILT)
+                        sweeps(::typeof(TIMED)) = TIMED[].points
+                        """,
+                    "const SEED = 1\n" => "const SEED = 2\n",
+                    "const DERIVED = Val(SEED)\n" => """
+                        const DERIVED = Val(SEED)
+                        const SECOND = (DERIVED === Val(2) || error("stale derived constant"); DERIVED)
+                        """)
+                write(source_file, revised_source)
+                sleep(mtimedelay)
+                Revise.revise(; throw)
+                @test isempty(Revise.queue_errors)
+                package = Base.invokelatest(getglobal, Main, Symbol(name))
+                get_binding(name::Symbol) = Base.invokelatest(getglobal, package, name)
+                @test get_binding(:TIMED)[] === get_binding(:DEFAULT)
+                @test get_binding(:TIMED_BUILT)[] === get_binding(:BUILT)
+                @test get_binding(:COPIED) === get_binding(:DEFAULT)
+                @test get_binding(:REPLACED).points === Int16(4)
+                @test get_binding(:SECOND) === Val(2)
+                @test !Base.invokelatest(isdefinedglobal, package, :REMOVED)
+                @test Base.invokelatest(get_binding(:sweeps), get_binding(:TIMED)) === Int16(1)
+            finally
+                rm_precompile("StaleConstRead$(Int(throw))")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("retry updates assignments evaluated before the retry")
+        @testset "retry updates assignments evaluated before the retry" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "RetryUpdatesAssignments", "src")
+                mkpath(package_directory)
+                write(joinpath(package_directory, "RetryUpdatesAssignments.jl"), """
+                    module RetryUpdatesAssignments
+                    include("settings.jl")
+                    include("readers.jl")
+                    end
+                    """)
+                settings_file = joinpath(package_directory, "settings.jl")
+                readers_file = joinpath(package_directory, "readers.jl")
+                write(joinpath(package_directory, "snapshot.jl"), "const SNAPSHOT = DERIVED\n")
+                write(settings_file, """
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    const SEED = 1
+                    const DERIVED = Val(SEED)
+                    """)
+                write(readers_file, "seed() = SEED\n")
+                sleep(mtimedelay)
+                @eval using RetryUpdatesAssignments
+                sleep(mtimedelay)
+                write(settings_file, """
+                    struct Grid; points::Int16; end
+                    const DEFAULT = Grid(1)
+                    const TIMED = Ref{Grid}(DEFAULT)
+                    const SEED = 2
+                    const DERIVED = Val(SEED)
+                    include("snapshot.jl")
+                    """)
+                write(readers_file, "seed() = SEED\nconst CAPTURED = Val(SEED)\n")
+                @yry(files=(settings_file, readers_file))
+                @test isempty(Revise.queue_errors)
+                @test Base.invokelatest(() -> RetryUpdatesAssignments.CAPTURED) === Val(2)
+                @test Base.invokelatest(() -> RetryUpdatesAssignments.SNAPSHOT) === Val(2)
+            finally
+                rm_precompile("RetryUpdatesAssignments")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("a failure that outlasts the second revision")
+        @testset "a failure that outlasts the second revision" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "StillFailing", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "StillFailing.jl")
+                source_code = """
+                    module StillFailing
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using StillFailing
+                sleep(mtimedelay)
+                revised_source = replace(source_code, "points::Int; end" => "points::Int16; end",
+                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst BROKEN = error(\"broken for good\")\n")
+                write(source_file, revised_source)
+                sleep(mtimedelay)
+                @test_throws Revise.ReviseEvalException Revise.revise(; throw=true)
+                # The failing file must not put the old `Grid` back.
+                @test Base.invokelatest(() -> fieldtype(StillFailing.Grid, :points)) === Int16
+                @test Base.invokelatest(() -> StillFailing.DEFAULT.points) === Int16(1)
+                pkgdata = Revise.pkgdatas[Base.PkgId(StillFailing)]
+                pkgfile = (pkgdata, only(Revise.srcfiles(pkgdata)))
+                @test pkgfile in Revise.revision_queue
+                delete!(Revise.revision_queue, pkgfile)
+            finally
+                rm_precompile("StillFailing")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("failed dependency replay during worklist retry")
+        @testset "failed dependency replay during worklist retry (checked first = $first)" for first in (false, true)
+            # With `first`, `CHECKED` runs before the failing new line, so its failed replay drops a line that ran.
+            test_directory = newtestdir()
+            name = "FailedDependencyReplay$(Int(first))"
+            try
+                package_directory = joinpath(test_directory, name, "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "$name.jl")
+                source_code = """
+                    module $name
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    const CHECKED = (fieldtype(Grid, :points) === Int || error("unsupported point type"); Grid(2))
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using $(Symbol(name))
+                sleep(mtimedelay)
+                revised_source = replace(source_code,
+                    "points::Int; end" => "points::Int16; end",
+                    first ?
+                        "Grid(2))\n" => "Grid(2))\nconst TIMED = Ref{Grid}(DEFAULT)\n" :
+                        "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
+                write(source_file, revised_source)
+                @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") yry()
+                @test Base.invokelatest(() -> (package = getglobal(Main, Symbol(name)); package.TIMED[] === package.DEFAULT))
+                pkgdata = Revise.pkgdatas[Base.PkgId(Base.invokelatest(getglobal, Main, Symbol(name)))]
+                file = only(Revise.srcfiles(pkgdata))
+                @test haskey(Revise.queue_errors, (pkgdata, file))
+                # A retry must evaluate `CHECKED` again and report it again.
+                @test_logs (:error, r"Failed to revise") match_mode=:any Revise.retry()
+                @test haskey(Revise.queue_errors, (pkgdata, file))
+                pop!(Revise.queue_errors, (pkgdata, file), nothing)
+            finally
+                rm_precompile(name)
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("interrupt during dependency replay")
+        @testset "interrupt during dependency replay" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "InterruptedDependencyReplay", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "InterruptedDependencyReplay.jl")
+                source_code = """
+                    module InterruptedDependencyReplay
+                    struct Grid; points::Int; end
+                    const DEFAULT = Grid(1)
+                    const INTERRUPTED = Ref(false)
+                    const CHECKED = begin
+                        if fieldtype(Grid, :points) === Int16 && !INTERRUPTED[]
+                            INTERRUPTED[] = true
+                            throw(InterruptException())
+                        end
+                        Grid(2)
+                    end
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using InterruptedDependencyReplay
+                sleep(mtimedelay)
+                revised_source = replace(source_code,
+                    "points::Int; end" => "points::Int16; end",
+                    "const DEFAULT = Grid(1)\n" => "const DEFAULT = Grid(1)\nconst TIMED = Ref{Grid}(DEFAULT)\n")
+                write(source_file, revised_source)
+                @test_logs (:error, r"Failed to revise") (:warn, r"The running code does not match") yry()
+                @test Base.invokelatest(() -> InterruptedDependencyReplay.INTERRUPTED[])
+                @test !Base.invokelatest(isdefinedglobal, InterruptedDependencyReplay, :TIMED)
+                pkgdata = Revise.pkgdatas[Base.PkgId(InterruptedDependencyReplay)]
+                pkgfile = (pkgdata, only(Revise.srcfiles(pkgdata)))
+                @test first(Revise.queue_errors[pkgfile]) isa InterruptException
+                @test pkgfile in Revise.revision_queue
+                pop!(Revise.queue_errors, pkgfile, nothing)
+                @lock Revise.revise_lock delete!(Revise.revision_queue, pkgfile)
+            finally
+                rm_precompile("InterruptedDependencyReplay")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     do_test("dependent re-evaluation inputs") && @testset "dependent re-evaluation inputs" begin
         revision_errors = Tuple{Revise.PkgData,String}[]
         parsed_revisions = Tuple{Revise.PkgData,String,Int,Any,Revise.ModuleExprsInfos,Bool}[]
         world = Base.get_world_counter()
         @test Revise.reeval_dependent_assignments!(revision_errors, view(parsed_revisions, :),
             Set{Type}(), world, world, Revise.AbstractWorker[]) === revision_errors
+        @test hasmethod(Revise.show_live!, Tuple{Revise.RevisionEntry,OrderedSet{Revise.DroppedExpression}})
+        pass = Revise.RevisionPass(; revision_errors, reeval_list=Base.IdSet{Union{Method,Type}}(),
+            handled_types=Base.IdSet{Type}(), world, predictions=Revise.TypePredictions(), throw=false)
+        @test Revise.evaluate_worklist!(pass) === nothing
     end
 
     if Revise.__bpart__[] && do_test("derived methods, wrapped and duplicated")
@@ -5445,12 +5676,12 @@ end
                 type_file = joinpath(package_directory, "types.jl")
                 entry_source = """
                     module StructDroppedInclude
+                    include("dropped.jl")
                     include("types.jl")
                     include("users.jl")
-                    include("dropped.jl")
                     end
                     """
-                write(type_file, "struct Parcel; a::Int; end\n")
+                write(type_file, "struct Parcel; a::Int; end\nconst DEFAULT = Parcel(1)\n")
                 write(joinpath(package_directory, "users.jl"), """
                     content(parcel::Parcel) = parcel.a
                     struct Envelope; parcel::Parcel; end
@@ -5464,10 +5695,15 @@ end
                 previous_parcel = StructDroppedInclude.Parcel(2)
                 @test StructDroppedInclude.content(previous_parcel) == 2
 
-                write(type_file, "struct Parcel; a::Int; b::Int; Parcel(a) = new(a, 0); end\n")
+                write(type_file, """
+                    struct Parcel; a::Int; b::Int; Parcel(a) = new(a, 0); end
+                    const DEFAULT = Parcel(1)
+                    const TIMED = Ref{Parcel}(DEFAULT)
+                    """)
                 write(entry_file, replace(entry_source, "include(\"dropped.jl\")\n" => ""))
                 @yry(files=(type_file, entry_file))
                 @test isempty(Revise.queue_errors)
+                @test @invokelatest(StructDroppedInclude.TIMED[] === StructDroppedInclude.DEFAULT)
                 current_parcel = @invokelatest StructDroppedInclude.Parcel(3)
                 @test @invokelatest(StructDroppedInclude.content(current_parcel)) == 3
                 @test_throws MethodError @invokelatest(StructDroppedInclude.content(previous_parcel))
