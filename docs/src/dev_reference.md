@@ -144,6 +144,18 @@ Revise.evaluate_worklist!
 Revise.finish_worklist!
 ```
 
+### Re-evaluating binding dependencies
+
+```@autodocs
+Modules = [Revise]
+Filter = item -> item isa Function && nameof(item) in (
+    :method_reads, :wrapped_definition, :transparent_type_wrapper, :type_reads, :type_name,
+    :add_constructor_argument_reads!, :add_constructor_reads!, :add_member_reads!,
+    :add_call_paths!, :assigns_function, :in_base, :runs_changed_code, :calls_changed,
+    :methods_at, :global_assignments, :reeval_dependent_assignments!,
+)
+```
+
 Revise pins its own method dispatch to the world age captured at initialization, so that
 revising a method Revise itself uses cannot disrupt its machinery mid-operation.
 
