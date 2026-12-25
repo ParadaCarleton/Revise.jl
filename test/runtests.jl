@@ -4977,7 +4977,8 @@ end
     if Revise.__bpart__[] && do_test("constants follow the functions they call")
         @testset "constants follow the functions they call" begin
             callees = OrderedSet{Vector{Symbol}}()
-            @test [:helper] in Revise.add_callees!(callees, :(helper.(1:2)))
+            @test Revise.add_callees!(callees, :(helper.(1:2)))
+            @test [:helper] in callees
             test_directory = newtestdir()
             try
                 name = "CalledFunctions"
@@ -5004,11 +5005,14 @@ end
                     const GRID = Grid(2, 3)
                     const APPLIED = RULE(1)
                     const PASSED = map(helper, (1, 2))
+                    const APPLY = (map,)
+                    const INDEXED = APPLY[1](helper, (1, 2))
                     const BROADCAST = helper.([1, 2])
                     const LAZY = OncePerProcess{Int}(() -> helper(4))
                     const NESTED = let n = 5; scaled(n) end
                     const LATER = n -> helper(n)
                     const REGISTRY = registry()
+                    const CALLBACKS = [helper]
                     current_setting = helper(1)
                     end
                     """
@@ -5040,6 +5044,7 @@ end
                     @test binding(:GRID).points == helper(6)
                     @test binding(:APPLIED) == helper(2)
                     @test binding(:PASSED) == map(helper, (1, 2))
+                    @test binding(:INDEXED) == map(helper, (1, 2))
                     @test binding(:BROADCAST) == helper.([1, 2])
                     @test @invokelatest(binding(:LAZY)()) == helper(4)
                     @test binding(:NESTED) == 5scale
@@ -5048,8 +5053,9 @@ end
                 test_constants(identity, 2)
                 # An edit leaves the constants alone that run none of the edited code.
                 push!(binding(:REGISTRY), 1)
+                push!(binding(:CALLBACKS), binding(:helper))
                 Core.eval(CalledFunctions, :(current_setting = 42))
-                kept = (binding(:REGISTRY), binding(:LATER))
+                kept = (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
                 source_code = replace(source_code, "helper(n) = n\n" => "helper(n) = 10n\n")
                 write(source_file, source_code)
                 @yry()
@@ -5059,7 +5065,8 @@ end
                     @test Revise.runs_changed_code(binding(:helper), initial_world, revised_world, code_checks)
                 end
                 @test length(code_checks) == 1
-                @test kept === (binding(:REGISTRY), binding(:LATER))
+                @test kept === (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
+                @test length(binding(:CALLBACKS)) == 2
                 @test binding(:current_setting) == 42
                 table = binding(:TABLE)
                 source_code = replace(source_code, "SCALE = 2" => "SCALE = 3")
@@ -5076,7 +5083,7 @@ end
                 write(source_file, source_code)
                 @yry()
                 test_constants(n -> 10n, 3)
-                @test kept === (binding(:REGISTRY), binding(:LATER))
+                @test kept === (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
             finally
                 rm_precompile("CalledFunctionsConsumer")
                 rm_precompile("CalledFunctions")

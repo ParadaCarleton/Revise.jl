@@ -2160,10 +2160,14 @@ end
         return reads
     end
 
-    """Add the paths of callees in direct, parametric, and broadcast calls."""
+    """
+Add the paths of callees in direct, parametric, and broadcast calls.
+Return whether the expression contains a call.
+"""
     function add_callees!(callees::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
-        isa(ex, Expr) && ex.head !== :quote || return callees
-        if ex.head === :call || (isexpr(ex, :., 2) && isexpr(ex.args[2], :tuple))
+        isa(ex, Expr) && ex.head !== :quote || return false
+        has_call = ex.head === :call || (isexpr(ex, :., 2) && isexpr(ex.args[2], :tuple))
+        if has_call
             callee = ex.args[1]
             while isexpr(callee, :curly)
                 callee = callee.args[1]
@@ -2172,9 +2176,9 @@ end
             path === nothing || push!(callees, path)
         end
         for a in ex.args
-            add_callees!(callees, a)
+            has_call |= add_callees!(callees, a)
         end
-        return callees
+        return has_call
     end
 
     """Return whether `ex` assigns an anonymous function directly."""
@@ -2294,7 +2298,10 @@ end
                         end
                         (reads === nothing || isempty(reads)) && continue
                         runs = !method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
-                        callees = runs ? add_callees!(Set{Vector{Symbol}}(), rex.ex) : nothing
+                        callees = runs ? Set{Vector{Symbol}}() : nothing
+                        if callees !== nothing && !add_callees!(callees, rex.ex)
+                            callees = nothing
+                        end
                         push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, callees, method))
                     end
                 end
