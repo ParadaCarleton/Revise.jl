@@ -2178,11 +2178,12 @@ end
     Reevaluate tracked assignments and method definitions in load order when a dependency changes.
     Compare current bindings with their values at `world`, before the revision.
     Use `evaluated_world` for new expressions evaluated during this revision.
+    `redefined_world` is the world after the methods that dispatch on `handled_types` were evaluated again.
     Leave the error of a line that still waits in `pass` to the retry that evaluates it.
     """
     function reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, handled_types::AbstractSet{<:Type},
-            world::UInt, evaluated_world::UInt, worker_ps::AbstractVector;
+            world::UInt, evaluated_world::UInt, redefined_world::UInt, worker_ps::AbstractVector;
             pass::Union{Nothing,RevisionPass}=nothing,
             fresh::AbstractSet{Tuple{Module,RelocatableExpr}}=fresh_expressions(parsed))
         pass !== nothing && pass.interrupt && return revision_errors
@@ -2201,9 +2202,14 @@ end
         for (; mod, exs_infos, rex, pkgdata, file, reads, method) in global_assignments()
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
-            # A redefined type already re-evaluates the methods that dispatch on it.
-            changed(path) = (before = global_path_value(seen, mod, path)) !== global_path_value(latest, mod, path) &&
-                !(method && before isa Type && before in handled_types)
+            # A redefined type already re-evaluated the methods that dispatch on it. Those that name it
+            # through an alias read the old type then, unless the alias was already recomputed.
+            function changed(path)
+                before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
+                before === after && return false
+                return !(method && before isa Type && before in handled_types &&
+                    global_path_value(redefined_world, mod, path) === after)
+            end
             any(changed, reads) || continue
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
@@ -2241,7 +2247,7 @@ end
 else
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
-            ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
+            ::UInt, ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
             fresh::AbstractSet{Tuple{Module,RelocatableExpr}}=Set{Tuple{Module,RelocatableExpr}}()) =
         revision_errors
 end
@@ -2791,10 +2797,11 @@ all of them.
 A new line can read a constant that held a replaced type, or call a method that was not yet
 bound to it, until the steps after evaluation have run. After each round, re-evaluate the
 unchanged lines that read a binding the round changed. `evaluated_world` is the world after
-the first evaluation.
+the first evaluation, and `redefined_world` the world after the redefined types' methods were
+evaluated again.
 """
 function finish_worklist!(pass::RevisionPass, stored::AbstractDict{RevisionEntry,FileInfo}, evaluated_world::UInt,
-        parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, worker_ps::AbstractVector)
+        redefined_world::UInt, parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, worker_ps::AbstractVector)
     retry = !pass.interrupt && Base.get_world_counter() > evaluated_world
     while retry && !pass.interrupt && any(entry -> !isempty(entry.pending), pass.worklist)
         fresh = fresh_expressions(parsed)
@@ -2815,7 +2822,7 @@ function finish_worklist!(pass::RevisionPass, stored::AbstractDict{RevisionEntry
             show_live!(entry, pass.dropped)
         end
         retry && __bpart__[] && reeval_dependent_assignments!(pass.revision_errors, parsed, pass.handled_types,
-            before, Base.get_world_counter(), worker_ps; pass, fresh)
+            before, Base.get_world_counter(), redefined_world, worker_ps; pass, fresh)
     end
     for (entry, old) in stored
         restore!(entry, old)
@@ -3031,10 +3038,11 @@ function _revise(; throw::Bool=false)
         if !isempty(reeval_list) || !isempty(handled_types)
             redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps)
         end
+        redefined_world = Base.get_world_counter()
         # Assignments whose unchanged source reads a struct or constant redefined above.
         __bpart__[] && !isempty(finished) &&
-            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, worker_ps; pass)
-        stored === nothing || finish_worklist!(pass, stored, evaluated_world, parsed, worker_ps)
+            reeval_dependent_assignments!(revision_errors, parsed, handled_types, world, evaluated_world, redefined_world, worker_ps; pass)
+        stored === nothing || finish_worklist!(pass, stored, evaluated_world, redefined_world, parsed, worker_ps)
         interrupt |= pass.interrupt
 
         # Error handling
