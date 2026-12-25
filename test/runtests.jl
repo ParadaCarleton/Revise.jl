@@ -4802,6 +4802,13 @@ end
 
     if Revise.__bpart__[] && do_test("types follow the aliases that they read")
         @testset "types follow the aliases that they read" begin
+            @test isempty(Revise.type_reads(:(struct Scoped{Row}; row::Row; end)))
+            scoped_reads = Revise.type_reads(:(struct ScopedConstructor
+                row::Int
+                ScopedConstructor(Row::Int) = new(Row)
+                ScopedConstructor(row::Rows) where {Rows<:AbstractVector} = new(length(row))
+            end))
+            @test Set(scoped_reads) == Set([[:Int], [:AbstractVector]])
             testdir = newtestdir()
             try
                 dn = joinpath(testdir, "TypeReads", "src")
@@ -4830,6 +4837,11 @@ end
                     struct RowReader <: Reader{Row} end
                     abstract type RowsReader <: Reader{Rows} end
                     mutable struct Kept; const Row::Int; label::Symbol; end
+                    struct Scoped{Row}; row::Row; end
+                    struct ScopedConstructor
+                        row::Int
+                        ScopedConstructor(Row::Int) = new(Row)
+                    end
                     first_row(outer::Outer) = outer.holder.row
                     const HOLDERS = Holder[]
                     end
@@ -4840,6 +4852,8 @@ end
                 sleep(mtimedelay)
                 latest(name::Symbol) = @invokelatest getglobal(TypeReads, name)
                 kept = latest(:Kept)
+                scoped = @invokelatest which(latest(:Scoped), (Int,))
+                scoped_constructor = @invokelatest which(latest(:ScopedConstructor), (Int,))
                 for (text, row) in ("@NamedTuple{a::Int, b::Float64}" => (; a=1, b=2.0), "@NamedTuple{a::Int}" => (; a=1), "Int8" => Int8(3))
                     write(fn, source(text, "Int16"))
                     @yry()
@@ -4862,6 +4876,8 @@ end
                     @test (@invokelatest latest(:first_row)(outer)) === row
                     @test length(@invokelatest methods(latest(:first_row))) == 1
                     @test latest(:Kept) === kept
+                    @test (@invokelatest which(latest(:Scoped), (Int,))) === scoped
+                    @test (@invokelatest which(latest(:ScopedConstructor), (Int,))) === scoped_constructor
                 end
                 # A new spelling of the same alias keeps every type.
                 names = (:Holder, :Outer, :Defaults, :Checked, :Bounded, :RowReader, :RowsReader, :Kept)

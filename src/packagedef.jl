@@ -2167,12 +2167,62 @@ end
         header = definition.args[definition.head === :struct ? 2 : 1]
         reads = add_global_reads!(Set{Vector{Symbol}}(), header)
         definition.head === :struct && add_member_reads!(reads, definition.args[3])
-        delete!(reads, [type_name(header)])
-        return collect(reads)
+        declaration = isexpr(header, :<:) ? header.args[1] : header
+        locals = Set{Symbol}()
+        name = type_name(declaration)
+        name isa Symbol && push!(locals, name)
+        if isexpr(declaration, :curly)
+            for parameter in @view declaration.args[2:end]
+                parameter_name = type_name(parameter)
+                parameter_name isa Symbol && push!(locals, parameter_name)
+            end
+        end
+        return [path for path in reads if first(path) ∉ locals]
     end
 
-    """Return the name that the header of a type definition declares, such as `:A` for `A{T} <: B`."""
-    type_name(@nospecialize(header::Any)) = isexpr(header, (:<:, :curly)) ? type_name((header::Expr).args[1]) : header
+    """Return the name declared by a type header or a type parameter bound."""
+    function type_name(@nospecialize(header::Any))
+        isexpr(header, (:<:, :>:, :curly)) && return type_name((header::Expr).args[1])
+        isexpr(header, :comparison, 5) && return (header::Expr).args[3]
+        return header
+    end
+
+    """Add the type reads of constructor arguments. Skip argument names and defaults."""
+    function add_constructor_argument_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(argument::Any))
+        argument isa Expr || return nothing
+        if argument.head === :(::)
+            add_global_reads!(reads, argument.args[end])
+        elseif argument.head in (:kw, :(=), :(...))
+            add_constructor_argument_reads!(reads, argument.args[1])
+        elseif argument.head in (:parameters, :macrocall)
+            for nested in argument.args
+                add_constructor_argument_reads!(reads, nested)
+            end
+        end
+        return nothing
+    end
+
+    """Add the global type reads of an inner constructor's signature."""
+    function add_constructor_reads!(reads::AbstractSet{Vector{Symbol}}, signature::Expr)
+        scoped_reads = Set{Vector{Symbol}}()
+        locals = Set{Symbol}()
+        while signature.head !== :call
+            for expression in @view signature.args[2:end]
+                if signature.head === :where
+                    name = type_name(expression)
+                    name isa Symbol && push!(locals, name)
+                end
+                add_global_reads!(scoped_reads, expression)
+            end
+            signature = signature.args[1]::Expr
+        end
+        add_global_reads!(scoped_reads, signature.args[1])
+        for argument in @view signature.args[2:end]
+            add_constructor_argument_reads!(scoped_reads, argument)
+        end
+        union!(reads, (path for path in scoped_reads if first(path) ∉ locals))
+        return nothing
+    end
 
     """Add the global paths in the field types and constructor signatures of a struct's body."""
     function add_member_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(member::Any))
@@ -2180,7 +2230,7 @@ end
         if member.head === :(::)
             add_global_reads!(reads, member.args[end])
         elseif member.head in (:function, :(=)) && is_method_signature(member.args[1])
-            add_global_reads!(reads, member.args[1])
+            add_constructor_reads!(reads, member.args[1])
         elseif member.head === :(=)   # a field with a default value
             add_member_reads!(reads, member.args[1])
         elseif member.head in (:block, :const, :macrocall)
@@ -2194,7 +2244,7 @@ end
 
     # Add each symbol and dotted path (`A.B.c`) in `ex` outside quoted code. Local names
     # count too: a local never names a changed global, unless it shadows one.
-    function add_global_reads!(reads::Set{Vector{Symbol}}, @nospecialize(ex))
+    function add_global_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
         path = global_path(ex)
         if path !== nothing
             push!(reads, path)
