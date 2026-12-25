@@ -498,6 +498,14 @@ lost at all.
 const rewritten_caches = Set{PkgId}()
 
 """
+    Revise.stale_methods
+
+The files with a definition whose old methods can still run, and the [`Revise.StaleMethodError`](@ref) of each.
+Only a restart removes these methods. So the error returns to [`Revise.queue_errors`](@ref) after each revision of the file.
+"""
+const stale_methods = Dict{Tuple{PkgData,String},StaleMethodError}()   # locking is covered by revise_lock
+
+"""
     Revise.included_files
 
 Global variable, `included_files` gets populated by callbacks we register with `include`.
@@ -2477,8 +2485,8 @@ end
     """
     function runs_include(pkgdata::PkgData, file::AbstractString, mod::Module, rex::RelocatableExpr,
             path::AbstractString, destination::Module)::Bool
-        includes_directly(file, mod, rex) =
-            (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, without_functions(rex.ex))
+        includes_directly(includer::AbstractString, owner::Module, line::RelocatableExpr) =
+            (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, includer, owner, without_functions(line.ex))
         return includes_directly(file, mod, rex) || !any(zip(srcfiles(pkgdata), pkgdata.fileinfos)) do (other, inclusion)
             any(includes_directly(other, owner, line) for (owner, exs_infos) in inclusion.mod_exs_infos for line in keys(exs_infos))
         end
@@ -2574,7 +2582,7 @@ end
         rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
-        function report!(pkgdata::PkgData, file::String, err::Exception, @nospecialize(bt::Any))
+        function report!(pkgdata::PkgData, file::AbstractString, err::Exception, @nospecialize(bt::Any))
             push!(revision_errors, (pkgdata, file))
             queue_errors[(pkgdata, file)] = (err, bt)
             push!(failures, (err, bt))
@@ -2609,7 +2617,10 @@ end
                     exs_infos[rex] = newexinfos
                     replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
                     stale = pass === nothing ? nothing : get(pass.unreadable, (; mod, rex), nothing)
-                    stale === nothing || report!(pkgdata, file, stale, stale.backtrace)
+                    if stale !== nothing
+                        stale_methods[(pkgdata, file)] = stale
+                        report!(pkgdata, file, stale, stale.backtrace)
+                    end
                 catch err
                     # A later revision sees the deleted expression as new and evaluates it again.
                     delete!(exs_infos, rex)
@@ -3130,9 +3141,11 @@ function record_entry!(pass::RevisionPass, entry::RevisionEntry)
     end
     if isempty(pending)
         realias_orphaned_bindings!(mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
-        # A failed re-evaluation of an unchanged line keeps its error. Only a restart removes a stale method.
-        (pkgdata, file) in pass.revision_errors || first(get(queue_errors, (pkgdata, file), (nothing, nothing))) isa StaleMethodError ||
-            delete!(queue_errors, (pkgdata, file))
+        # A failed re-evaluation of an unchanged line keeps its error.
+        if (pkgdata, file) ∉ pass.revision_errors
+            stale = get(stale_methods, (pkgdata, file), nothing)
+            stale === nothing ? delete!(queue_errors, (pkgdata, file)) : (queue_errors[(pkgdata, file)] = (stale, stale.backtrace))
+        end
     else
         if pass.interrupt && (pkgdata, file) in pass.revision_errors
             interrupted_error, _ = queue_errors[(pkgdata, file)]

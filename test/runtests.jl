@@ -4925,8 +4925,10 @@ end
                 put("looped.jl", "const LoopedAlias = Row")
                 put("readers.jl", "struct Checked; content::Any; Checked(row::Row) = new(row); end",
                     "accepts(row::Alias) = :row", "accepts(holder::Holder) = :holder", "accepts(text::String) = :text")
-                put("fixed.jl", "const Fixed = identity(Int)", "fixed(row::Fixed) = row", "const READABLE = Ref(true)",
-                    "const Guarded = guardedtype()", "guarded(row::(READABLE[] ? Guarded : error(\"unreadable\"))) = row")
+                put_fixed(lines::AbstractString...) = put("fixed.jl", "const Fixed = identity(Int)", "fixed(row::Fixed) = row",
+                    "const READABLE = Ref(true)", "const Guarded = guardedtype()",
+                    "guarded(row::(READABLE[] ? Guarded : error(\"unreadable\"))) = row", lines...)
+                put_fixed()
                 bystander_dir = joinpath(testdir, "Bystander$name", "src")
                 mkpath(bystander_dir)
                 write(joinpath(bystander_dir, "Bystander$name.jl"),
@@ -4979,7 +4981,13 @@ end
                 @test err isa Revise.StaleMethodError
                 @test occursin("Restart Julia", sprint(showerror, err))
                 @test occursin("unreadable", sprint(showerror, err))
-                delete!(Revise.queue_errors, stale)
+                put_fixed("const Broken = error(\"broken\")")
+                @yry()
+                @test !(first(Revise.queue_errors[stale]) isa Revise.StaleMethodError)
+                put_fixed("const Broken = nothing")
+                @yry()
+                @test first(Revise.queue_errors[stale]) === err   # It returns once the other error is gone.
+                foreach(errors -> delete!(errors, stale), (Revise.stale_methods, Revise.queue_errors))   # For the next test sets.
                 revise()
                 @test isempty(Revise.queue_errors)
             finally

@@ -35,6 +35,7 @@ Revise.included_files
 Revise.watched_manifests
 Revise.extensions_stale
 Revise.rewritten_caches
+Revise.stale_methods
 ```
 
 The following are specific to user callbacks (see [`Revise.add_callback`](@ref)) and

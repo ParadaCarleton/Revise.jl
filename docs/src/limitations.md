@@ -63,7 +63,9 @@ It reads the names and their order from the source, so it misses these definitio
 - a method or type that a loop over `@eval` or a macro writes;
 - a type whose field type comes from a function call, such as `v::storage(Int)`, after an edit of that function;
 - a definition that names an alias of a submodule in the same file. Revise reads the submodule after the
-  rest of the file. Put the submodule in its own file to avoid this limit.
+  rest of the file. Put the submodule in its own file to avoid this limit;
+- a definition that names a constant of a file with two `include` lines, one in a function body and one
+  in a branch that does not run. Revise takes the position of the line outside the function.
 
 As a workaround, call [`revise`](@ref) on the module. It evaluates all definitions of the module
 again and picks up the new bindings.
