@@ -2600,9 +2600,11 @@ function sort_inclusions!(pass::RevisionPass)::Nothing
         permute!(srcfiles(pkgdata), order)
         permute!(pkgdata.fileinfos, order)
         position = invperm(order)
-        for entry in pass.worklist
-            entry.pkgdata === pkgdata && (entry.idx = position[entry.idx])
+        package_entries = view(pass.worklist, findall(entry -> entry.pkgdata === pkgdata, pass.worklist))
+        for entry in package_entries
+            entry.idx = position[entry.idx]
         end
+        sort!(package_entries; by=entry -> entry.idx)
     end
     return nothing
 end
@@ -3038,6 +3040,7 @@ function _revise(; throw::Bool=false)
             ordered_include_targets(pkgdata, file, mod_exs_infos_new) == ordered_include_targets(pkgdata, file, mod_exs_infos_old) ||
                 push!(pass.reincluded, pkgdata)
         end
+        sort_inclusions!(pass)
         stored = evaluate_worklist!(pass)
         sort_inclusions!(pass)
         evaluated_world = Base.get_world_counter()

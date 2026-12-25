@@ -4845,6 +4845,41 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("reordered includes evaluate before their consumers")
+        @testset "reordered includes evaluate before their consumers" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "ReorderedIncludes", "src")
+                mkpath(package_directory)
+                entry_file = joinpath(package_directory, "ReorderedIncludes.jl")
+                producer_file = joinpath(package_directory, "producer.jl")
+                consumer_file = joinpath(package_directory, "consumer.jl")
+                entry_source = """
+                    module ReorderedIncludes
+                    include("consumer.jl")
+                    include("producer.jl")
+                    end
+                    """
+                write(entry_file, entry_source)
+                write(producer_file, "const SETTING = 1\n")
+                write(consumer_file, "read_setting() = SETTING\n")
+                sleep(mtimedelay)
+                @eval using ReorderedIncludes
+                sleep(mtimedelay)
+                write(entry_file, replace(entry_source, "include(\"consumer.jl\")\ninclude(\"producer.jl\")" =>
+                    "include(\"producer.jl\")\ninclude(\"consumer.jl\")"))
+                write(producer_file, "const SETTING = 2\n")
+                write(consumer_file, "read_setting() = SETTING\nconst CAPTURED = SETTING\n")
+                @yry(files=(entry_file, producer_file, consumer_file))
+                @test isempty(Revise.queue_errors)
+                @test Base.invokelatest(() -> ReorderedIncludes.CAPTURED) == 2
+            finally
+                rm_precompile("ReorderedIncludes")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("new assignment reads a stale constant")
         @testset "new assignment reads a stale constant (throw = $throw)" for throw in (false, true)
             # New lines evaluate before the dependents of the redefined `Grid` are recomputed.
