@@ -4763,6 +4763,43 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("methods that name a redefined struct through an alias")
+        @testset "methods that name a redefined struct through an alias" begin
+            # The methods that dispatch on `Seat` are evaluated again before `Alias` is recomputed.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "StructAlias", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "StructAlias.jl")
+                src = """
+                    module StructAlias
+                    struct Seat; score::Int; end
+                    const Alias = Seat
+                    named(seat::Seat) = :named
+                    kept(seat::Alias) = :kept
+                    make() = Seat(1)
+                    end
+                    """
+                write(fn, src)
+                sleep(mtimedelay)
+                @eval using StructAlias
+                sleep(mtimedelay)
+                @test StructAlias.kept(StructAlias.make()) === :kept
+                write(fn, replace(src, "score::Int;" => "score::Int8;", "make() =" => "added(seat::Alias) = :added\nmake() ="))
+                @yry()
+                @test isempty(Revise.queue_errors)
+                for (reader, answer) in (:named => :named, :kept => :kept, :added => :added)
+                    method = @invokelatest getglobal(StructAlias, reader)
+                    @test @invokelatest(method(@invokelatest(StructAlias.make()))) === answer
+                    @test length(@invokelatest(methods(method))) == 1
+                end
+            finally
+                rm_precompile("StructAlias")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("new assignment reads a stale constant")
         @testset "new assignment reads a stale constant (throw = $throw)" for throw in (false, true)
             # New lines evaluate before the dependents of the redefined `Grid` are recomputed.
@@ -4995,7 +5032,7 @@ end
         parsed_revisions = Tuple{Revise.PkgData,String,Int,Any,Revise.ModuleExprsInfos,Bool}[]
         world = Base.get_world_counter()
         @test Revise.reeval_dependent_assignments!(revision_errors, view(parsed_revisions, :),
-            Set{Type}(), world, world, Revise.AbstractWorker[]) === revision_errors
+            Set{Type}(), world, world, world, Revise.AbstractWorker[]) === revision_errors
         @test hasmethod(Revise.show_live!, Tuple{Revise.RevisionEntry,OrderedSet{Revise.DroppedExpression}})
         pass = Revise.RevisionPass(; revision_errors, reeval_list=Base.IdSet{Union{Method,Type}}(),
             handled_types=Base.IdSet{Type}(), world, predictions=Revise.TypePredictions(), throw=false)
