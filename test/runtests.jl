@@ -4800,6 +4800,51 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("files stay in include order")
+        @testset "files stay in include order" begin
+            # A constant in a file that an earlier revision included is recomputed before the
+            # methods and constants of the files after it.
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "IncludeOrder", "src")
+                mkpath(dn)
+                put(file, lines...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
+                put_module(includes...) = put("IncludeOrder.jl", "module IncludeOrder", "struct Answer{T}; content::T; end", includes..., "end")
+                recorded_files() = basename.(Revise.srcfiles(Revise.pkgdatas[Base.PkgId(IncludeOrder)]))
+                looped = "foreach(include, (\"looped.jl\",))"   # Revise cannot read this path from the source.
+                put_module("include(\"types.jl\")", looped, "include(\"readers.jl\")")
+                put("types.jl", "struct Seat; score::Int; end")
+                put("looped.jl", "const LOOPED = 1")
+                put("readers.jl", "make() = Answer(Seat(1))")
+                sleep(mtimedelay)
+                @eval using IncludeOrder
+                sleep(mtimedelay)
+                put("aliases.jl", "const SeatAnswer = Answer{Seat}")
+                put_module("include(\"types.jl\")", looped, "include(\"aliases.jl\")", "include(\"readers.jl\")")
+                put("readers.jl", "make() = Answer(Seat(1))", "kept(answer::SeatAnswer) = :kept", "const HELD = SeatAnswer(Seat(2))")
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test recorded_files() == ["IncludeOrder.jl", "types.jl", "looped.jl", "aliases.jl", "readers.jl"]
+                put("types.jl", "struct Seat; score::Int8; end")
+                put("readers.jl", "make() = Answer(Seat(1))", "kept(answer::SeatAnswer) = :kept", "const HELD = SeatAnswer(Seat(2))",
+                    "added(answer::SeatAnswer) = :added")
+                @yry()
+                @test isempty(Revise.queue_errors)
+                answer = @invokelatest IncludeOrder.make()
+                @test @invokelatest(IncludeOrder.kept(answer)) === :kept
+                @test @invokelatest(IncludeOrder.added(answer)) === :added
+                @test @invokelatest(getglobal(IncludeOrder, :HELD)) isa @invokelatest(getglobal(IncludeOrder, :SeatAnswer))
+                # A moved `include` line moves its file.
+                put_module("include(\"aliases.jl\")", "include(\"types.jl\")", looped, "include(\"readers.jl\")")
+                @yry()
+                @test recorded_files() == ["IncludeOrder.jl", "aliases.jl", "types.jl", "looped.jl", "readers.jl"]
+            finally
+                rm_precompile("IncludeOrder")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("new assignment reads a stale constant")
         @testset "new assignment reads a stale constant (throw = $throw)" for throw in (false, true)
             # New lines evaluate before the dependents of the redefined `Grid` are recomputed.

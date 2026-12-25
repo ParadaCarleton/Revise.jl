@@ -2028,7 +2028,7 @@ Record the round of the most recent attempt and its error, if any.
 mutable struct RevisionEntry
     const pkgdata::PkgData
     const file::String
-    const idx::Int
+    idx::Int
     const mod_exs_infos::ModuleExprsInfos
     const included::Bool
     const pending::Dict{Module,Vector{RelocatableExpr}}
@@ -2048,6 +2048,7 @@ const DroppedExpression = @NamedTuple{mod::Module, rex::RelocatableExpr}
 
 """
 Store the files to evaluate in order and the state from the deletion stage.
+`reincluded` holds the packages whose `include` lines the revision changed.
 """
 Base.@kwdef mutable struct RevisionPass
     const worklist::Vector{RevisionEntry} = RevisionEntry[]
@@ -2057,6 +2058,7 @@ Base.@kwdef mutable struct RevisionPass
     const world::UInt
     const predictions::TypePredictions
     const throw::Bool
+    const reincluded::IdSet{PkgData} = IdSet{PkgData}()
     round::Int = 0
     interrupt::Bool = false
     const dropped::Set{DroppedExpression} = Set{DroppedExpression}()
@@ -2556,16 +2558,53 @@ end
 
 # The files of `pkgdata` in `include` order, as indices into `pkgdata.fileinfos`, found
 # statically from the current sources (`current` holds the pending parses of files in
-# the revision under way; see `source_view`). Files not reached from an earlier file
-# (the package's root, or a file whose `include` names a non-literal path) start a new
-# traversal in index order.
+# the revision under way; see `source_view`). A file not reached from an earlier file
+# (the package's root, or a file whose `include` names a non-literal path) starts a new
+# traversal, placed after the file recorded before it.
 function include_order(pkgdata::PkgData, current::Dict{Tuple{String,Int},ModuleExprsInfos})
     order = Int[]
     visited = Set{Int}()
     for idx in eachindex(pkgdata.fileinfos)
-        include_order!(order, visited, pkgdata, current, idx)
+        reached = include_order!(Int[], visited, pkgdata, current, idx)
+        isempty(reached) && continue
+        previous = something(findfirst(==(idx - 1), order), 0)
+        splice!(order, (previous + 1):previous, reached)
     end
     return order
+end
+
+"""
+Return the include order of `pkgdata`, with the pending sources of `entries`.
+Return `nothing` and log the error when the scan of its sources fails, or throw it if `pass.throw`.
+"""
+function scan_include_order(pass::RevisionPass, pkgdata::PkgData, entries::Vector{RevisionEntry})::Union{Nothing,Vector{Int}}
+    current = Dict{Tuple{String,Int},ModuleExprsInfos}(
+        (entry.file, entry.idx) => entry.mod_exs_infos for entry in entries if entry.pkgdata === pkgdata)
+    try
+        return include_order(pkgdata, current)
+    catch err
+        handle_caught(err, catch_backtrace(), "IncludeOrderScanFailed"; throw = pass.throw || isa(err, InterruptException))
+        @error "scan for the include order of $(PkgId(pkgdata)) failed; its files keep their recorded order" exception=(err, catch_backtrace())
+        return nothing
+    end
+end
+
+"""
+Sort the files of the packages in `pass.reincluded` by include order.
+A revision records the files that it includes last, and later steps evaluate lines in recorded order.
+"""
+function sort_inclusions!(pass::RevisionPass)::Nothing
+    for pkgdata in pass.reincluded
+        order = scan_include_order(pass, pkgdata, pass.worklist)
+        (order === nothing || issorted(order)) && continue
+        permute!(srcfiles(pkgdata), order)
+        permute!(pkgdata.fileinfos, order)
+        position = invperm(order)
+        for entry in pass.worklist
+            entry.pkgdata === pkgdata && (entry.idx = position[entry.idx])
+        end
+    end
+    return nothing
 end
 
 function include_order!(order::Vector{Int}, visited::Set{Int}, pkgdata::PkgData,
@@ -2595,30 +2634,16 @@ function schedule_include!(pass::RevisionPass, pkgdata::PkgData, file::AbstractS
                         pass.reeval_list, pass.handled_types, pass.world, pass.predictions)
     mod_exs_infos_new === nothing && return nothing
     entry = RevisionEntry(pkgdata, String(file), idx, mod_exs_infos_new, true)
-    current = Dict{Tuple{String,Int},ModuleExprsInfos}()
-    for e in pass.worklist
-        e.pkgdata === pkgdata || continue
-        current[(e.file, e.idx)] = e.mod_exs_infos
-    end
-    current[(entry.file, idx)] = mod_exs_infos_new
+    order = scan_include_order(pass, pkgdata, [pass.worklist; entry])
     q = p + 1
-    # The scan reads the sources of files outside this pass; if that fails, evaluate
-    # at once and log the error (or rethrow it under `throw`).
-    try
-        rank = Dict{Int,Int}()
-        for (r, i) in enumerate(include_order(pkgdata, current))
-            rank[i] = r
-        end
+    if order !== nothing
+        rank = invperm(order)
         for j in p+1:length(pass.worklist)
             e = pass.worklist[j]
             e.pkgdata === pkgdata || continue
             rank[e.idx] > rank[idx] && break
             q = j + 1
         end
-    catch err
-        handle_caught(err, catch_backtrace(), "IncludeOrderScanFailed"; throw = pass.throw || isa(err, InterruptException))
-        @error "scan for the include order of $(PkgId(pkgdata)) failed; evaluating $file now" exception=(err, catch_backtrace())
-        q = p + 1
     end
     inline = all(j -> isempty(pass.worklist[j].pending), p+1:q-1)
     insert!(pass.worklist, q, entry)
@@ -2808,6 +2833,7 @@ function finish_worklist!(pass::RevisionPass, stored::AbstractDict{RevisionEntry
         filter!(location -> is_waiting(pass, location...), fresh)
         before = Base.get_world_counter()
         retry = evaluate_rounds!(pass)
+        sort_inclusions!(pass)
         for entry in pass.worklist
             if !haskey(stored, entry)
                 previous = fileinfo(entry.pkgdata, entry.idx)
@@ -3007,7 +3033,13 @@ function _revise(; throw::Bool=false)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
+        for (pkgdata, file, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+            mod_exs_infos_new isa ModuleExprsInfos || continue
+            ordered_include_targets(pkgdata, file, mod_exs_infos_new) == ordered_include_targets(pkgdata, file, mod_exs_infos_old) ||
+                push!(pass.reincluded, pkgdata)
+        end
         stored = evaluate_worklist!(pass)
+        sort_inclusions!(pass)
         evaluated_world = Base.get_world_counter()
         interrupt |= pass.interrupt
 

@@ -129,6 +129,8 @@ Revise.include_targets
 Revise.maybe_add_includes_to_pkgdata!
 Revise.RevisionEntry
 Revise.RevisionPass
+Revise.scan_include_order
+Revise.sort_inclusions!
 Revise.evaluate_rounds!
 Revise.record_entry!
 Revise.is_waiting
