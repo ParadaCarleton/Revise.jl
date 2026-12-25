@@ -1859,22 +1859,26 @@ Use the order of Revise's load callbacks for packages without recorded dependenc
 function packages_in_load_order()::Vector{PkgData}
     ordered = PkgData[]
     visited = Set{PkgId}()
-    function visit_package!(pkgdata::PkgData)
-        id = PkgId(pkgdata)
-        id in visited && return
-        push!(visited, id)
-        for requirement in pkgdata.requirements
-            dependency = get(pkgdatas, requirement, nothing)
-            dependency === nothing || visit_package!(dependency)
-        end
-        push!(ordered, pkgdata)
-        return nothing
-    end
     for pkgdata in values(pkgdatas)
-        pkgdata === pkgdatas[NOPACKAGE] || visit_package!(pkgdata)
+        pkgdata === pkgdatas[NOPACKAGE] || visit_package!(ordered, visited, pkgdata)
     end
-    visit_package!(pkgdatas[NOPACKAGE])
+    visit_package!(ordered, visited, pkgdatas[NOPACKAGE])
     return ordered
+end
+
+"""
+Append to `ordered` the tracked dependencies of `pkgdata`, then `pkgdata`, without the packages in `visited`.
+"""
+function visit_package!(ordered::Vector{PkgData}, visited::Set{PkgId}, pkgdata::PkgData)::Nothing
+    id = PkgId(pkgdata)
+    id in visited && return nothing
+    push!(visited, id)
+    for requirement in pkgdata.requirements
+        dependency = get(pkgdatas, requirement, nothing)
+        dependency === nothing || visit_package!(ordered, visited, dependency)
+    end
+    push!(ordered, pkgdata)
+    return nothing
 end
 
 """
