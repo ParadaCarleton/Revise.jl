@@ -37,6 +37,8 @@ function _precompile_()
     @warnpcfail precompile(Tuple{typeof(watch_package_callback), PkgId})
 
     @warnpcfail precompile(Tuple{typeof(revise)})
+    # `revise` calls `_revise` in Revise's frozen world, where inference does not follow it.
+    @warnpcfail precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:throw,),Tuple{Bool}}, typeof(_revise)})
     @warnpcfail precompile(Tuple{typeof(revise_first), Expr})
     @warnpcfail precompile(Tuple{typeof(includet), String})
     @warnpcfail precompile(Tuple{typeof(_includet), typeof(identity), Module, String})
