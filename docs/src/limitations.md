@@ -77,6 +77,22 @@ above.
 
 As a workaround, you can manually call [`revise`](@ref) to force re-evaluation of all definitions in `MyModule`, which will pick up the new bindings.
 
+#### A constant follows an edited function only along the calls that Julia recorded
+
+On Julia 1.12 and later, Revise evaluates `const TABLE = table(3)` again after you edit `table`,
+a function that `table` calls, or a constant that one of them reads. To find such constants,
+Revise asks whether the edit ended the validity of compiled code of a function that the
+assignment names. This check misses two kinds of edit:
+
+- an edit behind a call that type inference did not resolve, such as `Base.invokelatest(helper)`;
+- a new or edited method of a function from `Base`, such as `Base.length(::MyType)`, when the
+  assignment reaches it only through functions from `Base`.
+
+For these, call [`revise`](@ref) on the module, or edit the line of the constant.
+
+An assignment that runs again makes a new value. If your session filled the old value, for
+example a cache, the new one starts empty.
+
 #### [Code already running in a task (including `Threads.@spawn`)](@id world-age-tasks)
 
 Revise installs revised methods as *new* definitions, which take effect in a new

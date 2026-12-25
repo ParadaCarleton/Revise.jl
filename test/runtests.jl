@@ -4974,6 +4974,92 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("constants follow the functions they call")
+        @testset "constants follow the functions they call" begin
+            test_directory = newtestdir()
+            try
+                name = "CalledFunctions"
+                package_directory = joinpath(test_directory, name, "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "$name.jl")
+                source_code = """
+                    module CalledFunctions
+                    const SCALE = 2
+                    helper(n) = n
+                    scaled(n::Int) = SCALE * n
+                    table(n::Int) = [helper(i) for i in 1:n]
+                    keyed(; n::Int) = sum(table(n))
+                    registry() = Int[]
+                    struct Grid; points::Int; end
+                    Grid(rows::Int, columns::Int) = Grid(helper(rows * columns))
+                    struct Rule; order::Int; end
+                    (rule::Rule)(n::Int) = helper(rule.order + n)
+                    const RULE = Rule(1)
+                    const DIRECT = helper(1)
+                    const TABLE = table(3)
+                    const TOTAL = sum(TABLE)
+                    const KEYED = keyed(; n=2)
+                    const GRID = Grid(2, 3)
+                    const APPLIED = RULE(1)
+                    const PASSED = map(helper, (1, 2))
+                    const BROADCAST = helper.([1, 2])
+                    const LAZY = OncePerProcess{Int}(() -> helper(4))
+                    const NESTED = let n = 5; scaled(n) end
+                    const LATER = n -> helper(n)
+                    const REGISTRY = registry()
+                    end
+                    """
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using CalledFunctions
+                sleep(mtimedelay)
+                binding(constant::Symbol) = @invokelatest getglobal(CalledFunctions, constant)
+                function test_constants(helper, scale::Int)
+                    @test isempty(Revise.queue_errors)
+                    @test binding(:DIRECT) == helper(1)
+                    @test binding(:TABLE) == helper.(1:3)
+                    @test binding(:TOTAL) == sum(helper, 1:3)
+                    @test binding(:KEYED) == sum(helper, 1:2)
+                    @test binding(:GRID).points == helper(6)
+                    @test binding(:APPLIED) == helper(2)
+                    @test binding(:PASSED) == map(helper, (1, 2))
+                    @test binding(:BROADCAST) == helper.([1, 2])
+                    @test @invokelatest(binding(:LAZY)()) == helper(4)
+                    @test binding(:NESTED) == 5scale
+                    @test @invokelatest(binding(:LATER)(7)) == helper(7)
+                end
+                test_constants(identity, 2)
+                # An edit leaves the constants alone that run none of the edited code.
+                push!(binding(:REGISTRY), 1)
+                kept = (binding(:REGISTRY), binding(:LATER))
+                source_code = replace(source_code, "helper(n) = n\n" => "helper(n) = 10n\n")
+                write(source_file, source_code)
+                @yry()
+                test_constants(n -> 10n, 2)
+                @test kept === (binding(:REGISTRY), binding(:LATER))
+                table = binding(:TABLE)
+                source_code = replace(source_code, "SCALE = 2" => "SCALE = 3")
+                write(source_file, source_code)
+                @yry()
+                test_constants(n -> 10n, 3)
+                @test table === binding(:TABLE)
+                # A new method takes over the calls.
+                source_code = replace(source_code, "helper(n) = 10n\n" => "helper(n) = 10n\nhelper(n::Int) = -n\n")
+                write(source_file, source_code)
+                @yry()
+                test_constants(-, 3)
+                source_code = replace(source_code, "helper(n::Int) = -n\n" => "")
+                write(source_file, source_code)
+                @yry()
+                test_constants(n -> 10n, 3)
+                @test kept === (binding(:REGISTRY), binding(:LATER))
+            finally
+                rm_precompile("CalledFunctions")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("retry updates assignments evaluated before the retry")
         @testset "retry updates assignments evaluated before the retry" begin
             test_directory = newtestdir()
