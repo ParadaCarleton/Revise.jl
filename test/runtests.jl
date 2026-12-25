@@ -4800,6 +4800,73 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("types follow the aliases that they read")
+        @testset "types follow the aliases that they read" begin
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "TypeReads", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "TypeReads.jl")
+                source(row::AbstractString) = """
+                    module TypeReads
+                    const Row = $row
+                    const Rows = Vector{Row}
+                    abstract type Reader{T} end
+                    "A documented struct."
+                    struct Holder; row::Row; end
+                    struct Outer; holder::Holder; rows::Rows; end
+                    Base.@kwdef struct Defaults; rows::Rows = Row[]; label::Symbol = :none; end
+                    struct Checked
+                        content::Any
+                        Checked(row::Row) = new(row)
+                    end
+                    struct Bounded{T<:Rows}; content::T; end
+                    struct RowReader <: Reader{Row} end
+                    abstract type RowsReader <: Reader{Rows} end
+                    mutable struct Kept; const Row::Int; label::Symbol; end
+                    first_row(outer::Outer) = outer.holder.row
+                    const HOLDERS = Holder[]
+                    end
+                    """
+                write(fn, source("@NamedTuple{a::Int}"))
+                sleep(mtimedelay)
+                @eval using TypeReads
+                sleep(mtimedelay)
+                latest(name::Symbol) = @invokelatest getglobal(TypeReads, name)
+                kept = latest(:Kept)
+                for (text, row) in ("@NamedTuple{a::Int, b::Float64}" => (; a=1, b=2.0), "@NamedTuple{a::Int}" => (; a=1), "Int8" => Int8(3))
+                    write(fn, source(text))
+                    @yry()
+                    @test isempty(Revise.queue_errors)
+                    Row = typeof(row)
+                    @test latest(:Row) === Row
+                    @test fieldtype(latest(:Holder), :row) === Row
+                    @test fieldtypes(latest(:Outer)) === (latest(:Holder), Vector{Row})
+                    @test (@invokelatest latest(:Defaults)()).rows isa Vector{Row}
+                    @test (@invokelatest latest(:Checked)(row)).content === row
+                    @test length(@invokelatest methods(latest(:Checked))) == 1
+                    @test latest(:Bounded).var.ub === Vector{Row}
+                    @test supertype(latest(:RowReader)) === latest(:Reader){Row}
+                    @test supertype(latest(:RowsReader)) === latest(:Reader){Vector{Row}}
+                    @test eltype(latest(:HOLDERS)) === latest(:Holder)
+                    outer = @invokelatest latest(:Outer)((@invokelatest latest(:Holder)(row)), [row])
+                    @test (@invokelatest latest(:first_row)(outer)) === row
+                    @test length(@invokelatest methods(latest(:first_row))) == 1
+                    @test latest(:Kept) === kept
+                end
+                # A new spelling of the same alias keeps every type.
+                names = (:Holder, :Outer, :Defaults, :Checked, :Bounded, :RowReader, :RowsReader, :Kept)
+                before = latest.(names)
+                write(fn, source("Union{Int8}"))
+                @yry()
+                @test latest.(names) === before
+            finally
+                rm_precompile("TypeReads")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("files stay in include order")
         @testset "files stay in include order" begin
             # A constant in a file that an earlier revision included is recomputed before the

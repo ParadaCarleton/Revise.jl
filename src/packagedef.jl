@@ -2102,7 +2102,8 @@ end
 @static if isdefined(Base, :delete_binding)
     struct UnboundGlobal end   # the value of a global path unbound in some world
 
-    # A tracked top-level assignment and the global paths (`[:N]`, `[:Mod, :N]`) its source reads.
+    # A tracked top-level assignment, type definition or method definition, and the global paths
+    # (`[:N]`, `[:Mod, :N]`) its source reads.
     struct GlobalAssignment
         mod::Module
         exs_infos::ExprsInfos
@@ -2111,6 +2112,7 @@ end
         file::String
         reads::Vector{Vector{Symbol}}
         call_paths::Union{Nothing,Set{Vector{Symbol}}}
+        defines_type::Bool   # a type definition, whose `reads` are those that fix the type
         method::Bool   # a method definition, whose `reads` are those of its signature
     end
 
@@ -2134,13 +2136,51 @@ end
         if isexpr(uex, :macrocall) && definitions !== nothing
             any(definition -> definition isa SigInfo, definitions) || return nothing
         end
-        # Look for the definition in the last argument of wrappers such as `@inline`.
-        while isa(uex, Expr) && uex.head === :macrocall && length(uex.args) >= 3 && isa(uex.args[end], Expr)
-            uex = unwrap(uex.args[end])
-        end
+        uex = wrapped_definition(uex)
         isa(uex, Expr) && uex.head in (:function, :(=)) && !isempty(uex.args) || return nothing
         is_method_signature(uex.args[1]) || return nothing
         return collect(add_global_reads!(Set{Vector{Symbol}}(), uex.args[1]))
+    end
+
+    """Return the definition in the last argument of wrappers such as `@inline` and `@kwdef`."""
+    function wrapped_definition(@nospecialize(ex::Any))
+        while isa(ex, Expr) && ex.head === :macrocall && length(ex.args) >= 3 && isa(ex.args[end], Expr)
+            ex = unwrap(ex.args[end])
+        end
+        return ex
+    end
+
+    """
+    Return the global paths that fix the type defined in `ex`.
+    These are the paths in its header, its field types and the signatures of its inner constructors.
+    Return `nothing` when `ex` defines no type.
+    """
+    function type_reads(ex::Expr)
+        definition = wrapped_definition(unwrap(ex))
+        isa(definition, Expr) && definition.head in (:struct, :abstract, :primitive) || return nothing
+        header = definition.args[definition.head === :struct ? 2 : 1]
+        reads = add_global_reads!(Set{Vector{Symbol}}(), header)
+        definition.head === :struct && add_member_reads!(reads, definition.args[3])
+        delete!(reads, [type_name(header)])
+        return collect(reads)
+    end
+
+    """Return the name that the header of a type definition declares, such as `:A` for `A{T} <: B`."""
+    type_name(@nospecialize(header::Any)) = isexpr(header, (:<:, :curly)) ? type_name((header::Expr).args[1]) : header
+
+    """Add the global paths in the field types and constructor signatures of a struct's body."""
+    function add_member_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(member::Any))
+        isa(member, Expr) || return reads
+        if member.head === :(::)
+            add_global_reads!(reads, member.args[end])
+        elseif member.head in (:function, :(=)) && is_method_signature(member.args[1])
+            add_global_reads!(reads, member.args[1])
+        elseif member.head === :(=)   # a field with a default value
+            add_member_reads!(reads, member.args[1])
+        elseif member.head in (:block, :const, :macrocall)
+            foreach(argument -> add_member_reads!(reads, argument), member.args)
+        end
+        return reads
     end
 
     is_method_signature(@nospecialize(sig)) = isa(sig, Expr) &&
@@ -2283,7 +2323,7 @@ end
         return reached
     end
 
-    """Find top-level assignments and method signatures in package and source order."""
+    """Find top-level assignments, type definitions and method signatures in package and source order."""
     function global_assignments(packages::AbstractVector{PkgData})
         assignments = GlobalAssignment[]
         for pkgdata in packages
@@ -2293,7 +2333,11 @@ end
                     revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
                     for (rex, definitions) in exs_infos
                         reads = assignment_reads(rex.ex)
-                        method = false
+                        defines_type = method = false
+                        if reads === nothing
+                            reads = type_reads(rex.ex)
+                            defines_type = reads !== nothing
+                        end
                         if reads === nothing
                             reads = method_reads(rex.ex, definitions)
                             method = true
@@ -2304,7 +2348,7 @@ end
                         if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
                             call_paths = nothing
                         end
-                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, method))
+                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, defines_type, method))
                     end
                 end
             end
@@ -2313,7 +2357,7 @@ end
     end
 
     """
-    Reevaluate tracked assignments and method definitions in load order when a dependency changes.
+    Reevaluate tracked assignments, type definitions and method definitions in load order when a dependency changes.
     Compare current bindings with their values at `world`, before the revision.
     For a function that an assignment calls or passes on, also compare the code that it runs.
     Use `evaluated_world` for new expressions evaluated during this revision.
@@ -2328,7 +2372,7 @@ end
         pass !== nothing && pass.interrupt && return revision_errors
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         Base.get_world_counter() == world && return revision_errors
-        # Only a redefined type or an evaluated assignment changes a global that a method signature reads.
+        # Only a redefined type or an evaluated assignment changes a global that a type or a method signature reads.
         rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
         # A dependent package can still have unparsed initializers in its precompile cache.
         packages = packages_in_load_order()
@@ -2343,17 +2387,18 @@ end
         end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
-        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, method) in global_assignments(packages)
-            method && !rebound && continue
+        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type, method) in global_assignments(packages)
+            (defines_type || method) && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
-            # A redefined type already re-evaluated the methods that dispatch on it. Those that name it
-            # through an alias read the old type then, unless the alias was already recomputed.
+            # A redefined type already re-evaluated the types that hold it and the methods that dispatch
+            # on it. Those that name it through an alias read the old type then, unless the alias was
+            # already recomputed.
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
                 before === after && return call_paths !== nothing && (before isa Function || path in call_paths) &&
                     runs_changed_code(before, seen, latest, checks)
-                return !(method && before isa Type && before in handled_types &&
+                return !((defines_type || method) && before isa Type && before in handled_types &&
                     global_path_value(redefined_world, mod, path) === after)
             end
             any(changed, reads) || continue
@@ -2361,7 +2406,7 @@ end
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
                 try
-                    if method && (old = get(exs_infos, rex, nothing)) !== nothing
+                    if (defines_type || method) && (old = get(exs_infos, rex, nothing)) !== nothing
                         for info in old
                             info isa SigInfo && handle_method_deletion!(info, rex, survivors, latest)
                         end
