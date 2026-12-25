@@ -2229,14 +2229,9 @@ end
     function runs_changed_code(@nospecialize(callee::Any), seen::UInt, latest::UInt,
             checks::AbstractDict{CallWorlds,Bool})
         seen == latest && return false
-        if callee isa Type
-            unwrapped = Base.unwrap_unionall(callee)
-            unwrapped isa DataType && !in_base(parentmodule(unwrapped)) || return false
-            receiver = Type{<:callee}
-        else
-            receiver = typeof(callee)
-            in_base(parentmodule(receiver)) && return false
-        end
+        described = callee isa Type ? Base.unwrap_unionall(callee) : typeof(callee)
+        described isa DataType && !in_base(parentmodule(described)) || return false
+        receiver = callee isa Type ? Type{<:callee} : described
         return get!(checks, (; receiver, seen, latest)) do
             calls_changed(Tuple{receiver,Vararg{Any}}, seen, latest) ||
                 calls_changed(Tuple{typeof(Core.kwcall),Any,receiver,Vararg{Any}}, seen, latest)
