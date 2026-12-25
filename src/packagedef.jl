@@ -2110,7 +2110,7 @@ end
         pkgdata::PkgData
         file::String
         reads::Vector{Vector{Symbol}}
-        callees::Union{Nothing,Set{Vector{Symbol}}}  # calls in an initializer eligible for code-change replay
+        call_paths::Union{Nothing,Set{Vector{Symbol}}}
         method::Bool   # a method definition, whose `reads` are those of its signature
     end
 
@@ -2161,10 +2161,10 @@ end
     end
 
     """
-Add the paths of callees in direct, parametric, and broadcast calls.
-Return whether the expression contains a call.
-"""
-    function add_callees!(callees::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
+    Add global paths of callees and their arguments.
+    Return whether the expression contains a call.
+    """
+    function add_call_paths!(paths::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
         isa(ex, Expr) && ex.head !== :quote || return false
         has_call = ex.head === :call || (isexpr(ex, :., 2) && isexpr(ex.args[2], :tuple))
         if has_call
@@ -2173,10 +2173,15 @@ Return whether the expression contains a call.
                 callee = callee.args[1]
             end
             path = global_path(callee)
-            path === nothing || push!(callees, path)
+            path === nothing || push!(paths, path)
+            arguments = ex.head === :call ? view(ex.args, 2:length(ex.args)) : ex.args[2].args
+            for argument in arguments
+                path = global_path(argument)
+                path === nothing || push!(paths, path)
+            end
         end
         for a in ex.args
-            has_call |= add_callees!(callees, a)
+            has_call |= add_call_paths!(paths, a)
         end
         return has_call
     end
@@ -2300,11 +2305,11 @@ Return whether the expression contains a call.
                         end
                         (reads === nothing || isempty(reads)) && continue
                         runs = !method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
-                        callees = runs ? Set{Vector{Symbol}}() : nothing
-                        if callees !== nothing && !add_callees!(callees, rex.ex)
-                            callees = nothing
+                        call_paths = runs ? Set{Vector{Symbol}}() : nothing
+                        if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
+                            call_paths = nothing
                         end
-                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, callees, method))
+                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, method))
                     end
                 end
             end
@@ -2343,7 +2348,7 @@ Return whether the expression contains a call.
         end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
-        for (; mod, exs_infos, rex, pkgdata, file, reads, callees, method) in global_assignments(packages)
+        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, method) in global_assignments(packages)
             method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
@@ -2351,7 +2356,7 @@ Return whether the expression contains a call.
             # through an alias read the old type then, unless the alias was already recomputed.
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
-                before === after && return callees !== nothing && (before isa Function || path in callees) &&
+                before === after && return call_paths !== nothing && (before isa Function || path in call_paths) &&
                     runs_changed_code(before, seen, latest, checks)
                 return !(method && before isa Type && before in handled_types &&
                     global_path_value(redefined_world, mod, path) === after)

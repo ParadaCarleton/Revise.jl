@@ -4976,9 +4976,9 @@ end
 
     if Revise.__bpart__[] && do_test("constants follow the functions they call")
         @testset "constants follow the functions they call" begin
-            callees = OrderedSet{Vector{Symbol}}()
-            @test Revise.add_callees!(callees, :(helper.(1:2)))
-            @test [:helper] in callees
+            call_paths = OrderedSet{Vector{Symbol}}()
+            @test Revise.add_call_paths!(call_paths, :(helper.(1:2)))
+            @test [:helper] in call_paths
             test_directory = newtestdir()
             try
                 name = "CalledFunctions"
@@ -5006,6 +5006,7 @@ end
                     const KEYED = keyed(; n=2)
                     const GRID = Grid(2, 3)
                     const APPLIED = RULE(1)
+                    const MAPPED_RULE = map(RULE, (1, 2))
                     const PASSED = map(helper, (1, 2))
                     const APPLY = (map,)
                     const INDEXED = APPLY[1](helper, (1, 2))
@@ -5046,6 +5047,7 @@ end
                     @test binding(:KEYED) == sum(helper, 1:2)
                     @test binding(:GRID).points == helper(6)
                     @test binding(:APPLIED) == helper(2)
+                    @test binding(:MAPPED_RULE) == (helper(2), helper(3))
                     @test binding(:PASSED) == map(helper, (1, 2))
                     @test binding(:INDEXED) == map(helper, (1, 2))
                     @test binding(:BROADCAST) == helper.([1, 2])
