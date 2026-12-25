@@ -102,6 +102,8 @@ Revise.remove_callback
 
 ```@docs
 Revise.revise_file_now
+Revise.include_order
+Revise.include_order!
 Revise.redefine_bindings!
 Revise.old_methods_with
 Revise.closures_to_rebuild
