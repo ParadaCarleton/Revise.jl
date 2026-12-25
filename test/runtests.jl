@@ -4846,20 +4846,23 @@ end
     end
 
     if Revise.__bpart__[] && do_test("struct revision across a chain of packages")
-        @testset "struct revision across a chain of packages" begin
-            # Each package holds a struct of the one before it. `pkgdatas` keeps them in no order.
+        @testset "struct revision across a chain of packages (precompiled = $precompiled)" for precompiled in (true, false)
+            # Each package holds a struct from its dependency.
             testdir = newtestdir()
-            names = ["RevisedLink$letter" for letter in 'A':'P']
+            prefix = precompiled ? "PrecompiledLink" : "SourceLoadedLink"
+            names = ["$prefix$letter" for letter in 'A':'P']
             try
-                function put(name, lines...)
+                function put(name::AbstractString, lines::AbstractString...)
                     mkpath(joinpath(testdir, name, "src"))
-                    write(joinpath(testdir, name, "src", "$name.jl"), join(("module $name", lines..., "end"), "\n") * "\n")
+                    source = join(("module $name", lines..., "end"), "\n") * "\n"
+                    write(joinpath(testdir, name, "src", "$name.jl"), precompiled ? source : "__precompile__(false)\n" * source)
                 end
                 put(first(names), "struct Seat; content::Int; end", "make() = Seat(1)")
                 for (previous, name) in zip(names, names[2:end])
                     put(name, "using $previous: $previous", "struct Seat; content::$previous.Seat; end", "make() = Seat($previous.make())")
                 end
                 sleep(mtimedelay)
+                Base.require(@__MODULE__, Symbol(last(names)))
                 packages = [Base.require(@__MODULE__, Symbol(name)) for name in names]
                 sleep(mtimedelay)
                 put(first(names), "struct Seat; content::Int8; end", "make() = Seat(1)")

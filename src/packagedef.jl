@@ -466,7 +466,7 @@ and julia objects, and allows re-evaluation of code in the proper module scope.
 It is a dictionary indexed by PkgId:
 `pkgdatas[id]` returns a value of type [`Revise.PkgData`](@ref).
 """
-const pkgdatas = Dict{PkgId,PkgData}(NOPACKAGE => PkgData(NOPACKAGE))
+const pkgdatas = OrderedDict{PkgId,PkgData}(NOPACKAGE => PkgData(NOPACKAGE))
 
 # Accessors that take `revise_lock` for the duration of a single `pkgdatas`
 # operation. Use these (rather than touching `pkgdatas` directly) anywhere that
@@ -1852,10 +1852,29 @@ function find_superseded_types!(replaced_names::AbstractVector{Core.TypeName},
     return superseded
 end
 
-"""Return the tracked packages in the order in which Julia loaded them, so that a dependency precedes its users."""
+"""
+Return tracked packages with recorded dependencies before their users.
+Use the order of Revise's load callbacks for packages without recorded dependencies.
+"""
 function packages_in_load_order()::Vector{PkgData}
-    order = Dict{Module,Int}(mod => position for (position, mod) in enumerate(Base.loaded_modules_array()))
-    return sort!(collect(PkgData, values(pkgdatas)); by=pkgdata -> get(order, get(Base.loaded_modules, PkgId(pkgdata), nothing), typemax(Int)))
+    ordered = PkgData[]
+    visited = Set{PkgId}()
+    function visit_package!(pkgdata::PkgData)
+        id = PkgId(pkgdata)
+        id in visited && return
+        push!(visited, id)
+        for requirement in pkgdata.requirements
+            dependency = get(pkgdatas, requirement, nothing)
+            dependency === nothing || visit_package!(dependency)
+        end
+        push!(ordered, pkgdata)
+        return nothing
+    end
+    for pkgdata in values(pkgdatas)
+        pkgdata === pkgdatas[NOPACKAGE] || visit_package!(pkgdata)
+    end
+    visit_package!(pkgdatas[NOPACKAGE])
+    return ordered
 end
 
 """
