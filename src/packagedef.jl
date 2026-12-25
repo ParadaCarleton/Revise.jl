@@ -2262,6 +2262,8 @@ Return whether the expression contains a call.
             end
             # A new method can take over a compiled call and leave its code valid.
             if extended && compiled
+                previous = Base._which(instance.specTypes; world=seen, raise=false)
+                previous !== nothing && previous.method === method || continue
                 target = Base._which(instance.specTypes; world=latest, raise=false)
                 (target === nothing || target.method !== method) && return true
             end

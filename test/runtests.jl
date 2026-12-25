@@ -4993,6 +4993,8 @@ end
                     table(n::Int) = [helper(i) for i in 1:n]
                     keyed(; n::Int) = sum(table(n))
                     registry() = Int[]
+                    pinned(argument) = Ref(string(argument))
+                    pinned(argument::Int) = Ref("specific")
                     struct Grid; points::Int; end
                     Grid(rows::Int, columns::Int) = Grid(helper(rows * columns))
                     struct Rule; order::Int; end
@@ -5013,6 +5015,7 @@ end
                     const LATER = n -> helper(n)
                     const REGISTRY = registry()
                     const CALLBACKS = [helper]
+                    const PINNED = invoke(pinned, Tuple{Any}, 1)
                     current_setting = helper(1)
                     end
                     """
@@ -5056,7 +5059,13 @@ end
                 push!(binding(:CALLBACKS), binding(:helper))
                 Core.eval(CalledFunctions, :(current_setting = 42))
                 kept = (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
-                source_code = replace(source_code, "helper(n) = n\n" => "helper(n) = 10n\n")
+                pinned = binding(:PINNED)
+                pinned[] = "session state"
+                source_code = replace(source_code, "helper(n) = n\n" => "helper(n) = 10n\n",
+                    "pinned(argument) = Ref(string(argument))\n" => """
+                        pinned(argument) = Ref(string(argument))
+                        pinned(argument::AbstractString) = Ref(argument)
+                        """)
                 write(source_file, source_code)
                 @yry()
                 test_constants(n -> 10n, 2)
@@ -5067,6 +5076,8 @@ end
                 @test length(code_checks) == 1
                 @test kept === (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
                 @test length(binding(:CALLBACKS)) == 2
+                @test binding(:PINNED) === pinned
+                @test binding(:PINNED)[] == "session state"
                 @test binding(:current_setting) == 42
                 table = binding(:TABLE)
                 source_code = replace(source_code, "SCALE = 2" => "SCALE = 3")
