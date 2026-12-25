@@ -509,7 +509,7 @@ end
 
 """Append the `(path, module)` inclusions in the expression `ex`, which `file` evaluates in `mod`."""
 function add_include_targets!(targets::AbstractVector{Tuple{String,Module}}, pkgdata::PkgData, file::AbstractString,
-                              mod::Module, @nospecialize(ex))
+                              mod::Module, @nospecialize(ex::Any))
     dir = splitdir(String(file)::String)[1]
     for (inc, modarg) in collect_includes!(Tuple{String,Any}[], ex)
         destmod = modarg === nothing ? mod : something(resolve_module_literal(mod, modarg), mod)

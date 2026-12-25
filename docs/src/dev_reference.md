@@ -133,6 +133,7 @@ Revise.include_targets
 Revise.add_include_targets!
 Revise.maybe_add_includes_to_pkgdata!
 Revise.RevisionEntry
+Revise.ExtractionErrors
 Revise.RevisionPass
 Revise.scan_include_order
 Revise.sort_inclusions!
@@ -157,9 +158,9 @@ Revise.advance_world!
 ```@autodocs
 Modules = [Revise]
 Filter = item -> item isa Function && nameof(item) in (
-    :method_reads, :wrapped_definition, :type_header, :add_bound_names!, :transparent_type_wrapper,
+    :method_reads, :wrapped_definition, :type_header, :add_bound_names!,
     :type_reads, :type_name, :add_constructor_argument_reads!, :add_constructor_reads!, :add_member_reads!,
-    :add_call_paths!, :assigns_function, :in_base, :is_revisable, :runs_changed_code, :calls_changed,
+    :add_call_paths!, :assigns_function, :without_functions, :may_call, :in_base, :is_revisable, :runs_changed_code, :calls_changed,
     :methods_at, :global_assignments, :add_file_assignments!, :load_dependent_sources!,
     :extract_dependent_sigs!, :reeval_dependent_assignments!,
 )

@@ -927,7 +927,7 @@ end
     end
 
     # Collect top-level assignment targets without descending into local scopes.
-    function add_assigned_names!(names::AbstractSet{Symbol}, @nospecialize(ex))
+    function add_assigned_names!(names::AbstractSet{Symbol}, @nospecialize(ex::Any))
         isa(ex, Expr) || return names
         if is_doc_expr(ex)
             return add_assigned_names!(names, ex.args[4])
@@ -953,7 +953,7 @@ end
         return names
     end
 
-    function add_assignment_target!(names::AbstractSet{Symbol}, @nospecialize(lhs))
+    function add_assignment_target!(names::AbstractSet{Symbol}, @nospecialize(lhs::Any))
         if lhs isa Symbol
             push!(names, lhs)
         elseif isexpr(lhs, :(::), 2)
@@ -2080,9 +2080,13 @@ end
 
 const DroppedExpression = @NamedTuple{mod::Module, rex::RelocatableExpr}
 
+"""The error and backtrace of each line whose signatures Revise could not extract."""
+const ExtractionErrors = Dict{@NamedTuple{mod::Module, rex::RelocatableExpr},Tuple{Any,Any}}
+
 """
 Store the files to evaluate in order and the state from the deletion stage.
 `reincluded` holds the packages whose `include` lines the revision changed.
+`extraction_errors` holds the lines whose old signatures are unknown.
 """
 Base.@kwdef mutable struct RevisionPass
     const worklist::Vector{RevisionEntry} = RevisionEntry[]
@@ -2092,6 +2096,7 @@ Base.@kwdef mutable struct RevisionPass
     const world::UInt
     const predictions::TypePredictions
     const throw::Bool
+    const extraction_errors::ExtractionErrors = ExtractionErrors()
     const reincluded::IdSet{PkgData} = IdSet{PkgData}()
     const replayed::IdSet{ReplayedExpression} = IdSet{ReplayedExpression}()
     round::Int = 0
@@ -2116,7 +2121,6 @@ end
         rex::RelocatableExpr
         pkgdata::PkgData
         file::String
-        inclusion::FileInfo
         reads::Vector{Vector{Symbol}}
         call_paths::Union{Nothing,Set{Vector{Symbol}}}
         defines_type_or_method::Bool
@@ -2169,36 +2173,16 @@ end
         return name isa Symbol ? push!(names, name) : add_assigned_names!(names, source)
     end
 
-    """Check whether a type wrapper preserves its declaration even without extracted signatures."""
-    function transparent_type_wrapper(mod::Module, @nospecialize(reference::Any), world::UInt)
-        if reference isa GlobalRef
-            mod = reference.mod
-            reference = reference.name
-        end
-        path = global_path(reference)
-        path === nothing && return false
-        wrapper = global_path_value(world, mod, path)
-        return wrapper === Core.var"@doc" || wrapper === Base.var"@kwdef"
-    end
-
     """
     Return the global paths that fix the type defined in `ex`.
     These are the paths in its header, its field types and the signatures of its inner constructors.
-    Return `nothing` when `ex` defines no type.
+    Return `nothing` when `ex` defines no type or a macro call recorded no such type.
     """
     function type_reads(ex::Expr, mod::Module, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
         source = unwrap(ex)
         definition = wrapped_definition(source)
         header = type_header(definition)
         header === nothing && return nothing
-        if isexpr(source, :macrocall) && definitions === nothing
-            world = Base.get_world_counter()
-            wrapper = source
-            while wrapper !== definition
-                transparent_type_wrapper(mod, wrapper.args[1], world) || return nothing
-                wrapper = unwrap(wrapper.args[end])
-            end
-        end
         name = type_name(header)
         if isexpr(source, :macrocall) && definitions !== nothing
             any(info -> info isa TypeInfo && info.typname.module === mod && info.typname.name === name, definitions) ||
@@ -2329,6 +2313,17 @@ end
         return isexpr(ex, :->) || isexpr(ex, :function)
     end
 
+    """
+    Return `ex` without the functions that it defines, whose bodies wait for a call.
+    Keep the body of a `do` block, because the call that takes the block usually runs it at once.
+    """
+    function without_functions(@nospecialize(ex::Any))
+        isa(ex, Expr) || return ex
+        ex.head === :do && return Expr(:block, without_functions(ex.args[1]), without_functions(ex.args[2].args[2]))
+        ex.head in (:->, :function) || (ex.head === :(=) && is_method_signature(ex.args[1])) ? nothing :
+            Expr(ex.head, map(without_functions, ex.args)...)
+    end
+
     # `[:A, :B, :c]` for `A.B.c` or `[:c]` for `c`; `nothing` for anything else.
     function global_path(@nospecialize(ex))
         isa(ex, Symbol) && return [ex]
@@ -2357,6 +2352,10 @@ end
         described = callee isa Type ? Base.unwrap_unionall(callee) : typeof(callee)
         return !(callee isa UnboundGlobal) && described isa DataType && !in_base(parentmodule(described))
     end
+
+    """Return whether an assignment with these `call_paths` can call the object `callee`, which it reads at `path`."""
+    may_call(call_paths::Union{Nothing,AbstractSet{Vector{Symbol}}}, path::AbstractVector{Symbol}, @nospecialize(callee::Any)) =
+        call_paths !== nothing && (callee isa Function || path in call_paths)
 
     const CallWorlds = @NamedTuple{receiver::Type, seen::UInt, latest::UInt}
 
@@ -2455,9 +2454,8 @@ end
                     reads = type_reads(rex.ex, mod, definitions)
                     reads === nothing && (reads = method_reads(rex.ex, definitions))
                 end
-                # An anonymous function includes nothing until something calls it.
-                if (reads === nothing || !defines_type_or_method) && !assigns_function(rex.ex)
-                    for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, rex.ex)
+                if reads === nothing || !defines_type_or_method
+                    for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, without_functions(rex.ex))
                         for child in fileindices(pkgdata, path)
                             includemodule(pkgdata, child) === destination &&
                                 add_file_assignments!(assignments, visited, pkgdata, child)
@@ -2470,7 +2468,7 @@ end
                 if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
                     call_paths = nothing
                 end
-                push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, file, inclusion, reads, call_paths, defines_type_or_method))
+                push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type_or_method))
             end
         end
         return nothing
@@ -2497,15 +2495,17 @@ end
     end
 
     """
-    Extract the signatures of the files with a type or method that reads a global which the revision can change.
+    Extract the signature of each type and method that reads a global which the revision can change.
     These globals are the ones that an edited line binds, the constants that a function from outside
     `Base` computes, and the globals that read one of them.
     `packages` holds the edited packages and the packages that use them.
     Extraction reads the current value of a global. So the old signatures, which the revision
     deletes, are lost once the global changes.
+    Return the errors by line. An error matters only if the revision then changes a global of its line.
     """
     function extract_dependent_sigs!(packages::AbstractVector{PkgData},
-            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::Nothing
+            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::ExtractionErrors
+        errors = ExtractionErrors()
         rebound = Set{Symbol}()
         edited = false
         for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
@@ -2518,17 +2518,30 @@ end
                 end
             end
         end
-        edited || return nothing
+        edited || return errors
         world = Base.get_world_counter()
-        for (; mod, exs_infos, rex, pkgdata, file, inclusion, reads, call_paths, defines_type_or_method) in global_assignments(packages)
+        for (; mod, exs_infos, rex, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
             # An edited function can change each constant that it computes, also through other functions.
-            any(path -> any(in(rebound), path), reads) ||
-                (call_paths !== nothing && any(path -> is_revisable(global_path_value(world, mod, path)), call_paths)) || continue
+            function can_change(path::AbstractVector{Symbol})
+                any(in(rebound), path) && return true
+                callee = call_paths === nothing ? UnboundGlobal() : global_path_value(world, mod, path)
+                return may_call(call_paths, path, callee) && is_revisable(callee)
+            end
+            any(can_change, reads) || continue
             add_bound_names!(rebound, rex.ex)
-            defines_type_or_method && exs_infos[rex] === nothing &&
-                maybe_extract_sigs_or_queue_error!(pkgdata, file, inclusion)
+            defines_type_or_method && exs_infos[rex] === nothing || continue
+            line = ExprsInfos(rex => nothing)
+            try
+                instantiate_sigs!(ModuleExprsInfos(mod => line))
+                exs_infos[rex] = line[rex]
+            catch err
+                err isa InterruptException && rethrow()
+                bt = catch_backtrace()
+                log_caught(err, bt, "ExtractSigsFailed"; file, deltainfo=(mod, rex))
+                errors[(; mod, rex)] = (err, bt)
+            end
         end
-        return nothing
+        return errors
     end
 
     """
@@ -2562,8 +2575,7 @@ end
                 (; expressions=exs_infos, expression=rex) in pass.replayed
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
-                before === after && return call_paths !== nothing && (before isa Function || path in call_paths) &&
-                    runs_changed_code(before, seen, latest, checks)
+                before === after && return may_call(call_paths, path, before) && runs_changed_code(before, seen, latest, checks)
                 return !(already_replayed && before isa Type && before in handled_types &&
                     global_path_value(redefined_world, mod, path) === after)
             end
@@ -2572,6 +2584,8 @@ end
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
                 try
+                    unread = pass === nothing ? nothing : get(pass.extraction_errors, (; mod, rex), nothing)
+                    unread === nothing || throw(first(unread))   # The old methods of this line would stay.
                     if defines_type_or_method && (old = get(exs_infos, rex, nothing)) !== nothing
                         for info in old
                             info isa SigInfo && handle_method_deletion!(info, rex, survivors, latest)
@@ -2603,7 +2617,7 @@ end
         return revision_errors
     end
 else
-    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = nothing
+    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = ExtractionErrors()
     load_dependent_sources!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = PkgData[]
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
@@ -3334,7 +3348,8 @@ function _revise(; throw::Bool=false)
         end
 
         # Read the old signatures that the edited globals fix, before those globals change.
-        __bpart__[] && !isempty(parsed) && extract_dependent_sigs!(load_dependent_sources!(parsed), parsed)
+        extraction_errors = __bpart__[] && !isempty(parsed) ?
+            extract_dependent_sigs!(load_dependent_sources!(parsed), parsed) : ExtractionErrors()
 
         # Apply the deletions
         retractions = Retraction[]
@@ -3394,7 +3409,7 @@ function _revise(; throw::Bool=false)
         end
 
         # Do the evaluation
-        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw)
+        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, extraction_errors)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end

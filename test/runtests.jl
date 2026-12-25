@@ -4810,7 +4810,8 @@ end
             end), @__MODULE__, nothing)
             @test Set(scoped_reads) == Set([[:Int], [:AbstractVector]])
             fake_type = :(@discard_definition struct Ghost; row::Row; end)
-            @test Revise.type_reads(fake_type, @__MODULE__, nothing) === nothing
+            @test Revise.type_reads(fake_type, @__MODULE__, nothing) == [[:Row]]   # The macro can define the type.
+            @test Revise.type_reads(fake_type, @__MODULE__, Revise.TypeInfo[]) === nothing
             testdir = newtestdir()
             try
                 dn = joinpath(testdir, "TypeReads", "src")
@@ -4905,22 +4906,24 @@ end
     end
 
     if Revise.__bpart__[] && do_test("types follow the aliases of other files")
-        @testset "types follow the aliases of other files (computed = $computed)" for computed in (false, true)
+        @testset "types follow the aliases of other files ($name)" for (name, initializer) in
+                ("AliasFiles" => nothing, "ComputedAliasFiles" => "rowtype()", "IndexedAliasFiles" => "(rowtype,)[1]()")
             testdir = newtestdir()
-            name = computed ? "ComputedAliasFiles" : "AliasFiles"
             try
                 dn = joinpath(testdir, name, "src")
                 mkpath(dn)
                 put(file::AbstractString, lines::AbstractString...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
-                put_rows(Row::Type) = computed ? put("rows.jl", "rowtype() = $Row", "const Row = rowtype()") : put("rows.jl", "const Row = $Row")
-                put("$name.jl", "module $name", "const LATER = () -> include(\"aliases.jl\")", "include(\"rows.jl\")",
-                    (computed ? "const LOADED = " : "") * "include(\"aliases.jl\")", "struct Holder; row::Alias; end",
+                put_rows(Row::Type; Guarded::Type=Int) = put("rows.jl", "guardedtype() = (READABLE[] = true; $Guarded)",
+                    (initializer === nothing ? ("const Row = $Row",) : ("rowtype() = $Row", "const Row = $initializer"))...)
+                put("$name.jl", "module $name", "const LATER = () -> include(\"aliases.jl\")", "const LATEST = (() -> include(\"aliases.jl\"),)",
+                    "include(\"rows.jl\")", (initializer === nothing ? "" : "const LOADED = ") * "include(\"aliases.jl\")", "struct Holder; row::Alias; end",
                     "include(\"readers.jl\")", "include(\"fixed.jl\")", "end")
                 put_rows(Int)
                 put("aliases.jl", "const ALIAS_RUNS = Ref(0)", "const Alias = Row")
                 put("readers.jl", "struct Checked; content::Any; Checked(row::Row) = new(row); end",
                     "accepts(row::Alias) = :row", "accepts(holder::Holder) = :holder", "accepts(text::String) = :text")
-                put("fixed.jl", "const Fixed = identity(Int)", "fixed(row::Fixed) = row")
+                put("fixed.jl", "const Fixed = identity(Int)", "fixed(row::Fixed) = row", "const READABLE = Ref(true)",
+                    "const Guarded = guardedtype()", "guarded(row::(READABLE[] ? Guarded : error(\"unreadable\"))) = row")
                 bystander_dir = joinpath(testdir, "Bystander$name", "src")
                 mkpath(bystander_dir)
                 write(joinpath(bystander_dir, "Bystander$name.jl"),
@@ -4938,6 +4941,7 @@ end
                 @test length(first(values(only(bystander_data.fileinfos).mod_exs_infos))) >= 3   # Its lines are loaded.
                 @test !readers.extracted[]   # The revision must read the old signatures before `Row` changes.
                 kept = latest(:ALIAS_RUNS)
+                latest(:READABLE)[] = false   # An unreadable signature matters only once `Guarded` changes.
                 for Row in (Float64, Int8)
                     put_rows(Row)
                     @yry()
@@ -4955,8 +4959,17 @@ end
                     @test (@invokelatest accepts(@invokelatest latest(:Holder)(Row(1)))) === :holder
                 end
                 # The edits cannot change these signatures.
-                @test !record("fixed.jl").extracted[]
-                @test !only(bystander_data.fileinfos).extracted[]
+                definitions(info::Revise.FileInfo) = only(values(info.mod_exs_infos))
+                @test only(infos for (rex, infos) in definitions(record("fixed.jl")) if occursin("fixed(", string(rex.ex))) === nothing
+                @test all(isnothing, values(definitions(only(bystander_data.fileinfos))))
+                # This edit repairs the signature, but the old one is unknown, so its method would stay.
+                put_rows(Int8; Guarded=Float64)
+                @yry()
+                @test latest(:READABLE)[]
+                @test basename.(last.(keys(Revise.queue_errors))) == ["fixed.jl"]
+                Revise.retry()
+                @test isempty(Revise.queue_errors)
+                @test (@invokelatest latest(:guarded)(1.0)) === 1.0
             finally
                 rm_precompile(name)
                 rm_precompile("Bystander$name")
