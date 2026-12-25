@@ -2565,8 +2565,8 @@ function include_order(pkgdata::PkgData, current::Dict{Tuple{String,Int},ModuleE
     order = Int[]
     visited = Set{Int}()
     for idx in eachindex(pkgdata.fileinfos)
+        idx in visited && continue
         reached = include_order!(Int[], visited, pkgdata, current, idx)
-        isempty(reached) && continue
         previous = something(findfirst(==(idx - 1), order), 0)
         splice!(order, (previous + 1):previous, reached)
     end
@@ -2606,6 +2606,7 @@ function sort_inclusions!(pass::RevisionPass)::Nothing
         end
         sort!(package_entries; by=entry -> entry.idx)
     end
+    empty!(pass.reincluded)
     return nothing
 end
 
@@ -2636,6 +2637,7 @@ function schedule_include!(pass::RevisionPass, pkgdata::PkgData, file::AbstractS
                         pass.reeval_list, pass.handled_types, pass.world, pass.predictions)
     mod_exs_infos_new === nothing && return nothing
     entry = RevisionEntry(pkgdata, String(file), idx, mod_exs_infos_new, true)
+    push!(pass.reincluded, pkgdata)
     order = scan_include_order(pass, pkgdata, [pass.worklist; entry])
     q = p + 1
     if order !== nothing

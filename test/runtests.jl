@@ -5117,6 +5117,9 @@ end
         pass = Revise.RevisionPass(; revision_errors, reeval_list=Base.IdSet{Union{Method,Type}}(),
             handled_types=Base.IdSet{Type}(), world, predictions=Revise.TypePredictions(), throw=false)
         @test Revise.evaluate_worklist!(pass) === nothing
+        push!(pass.reincluded, Revise.PkgData(Base.PkgId(nothing, "NoIncludes"), nothing))
+        Revise.sort_inclusions!(pass)
+        @test isempty(pass.reincluded)
     end
 
     if Revise.__bpart__[] && do_test("derived methods, wrapped and duplicated")
