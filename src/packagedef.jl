@@ -2116,6 +2116,7 @@ end
         rex::RelocatableExpr
         pkgdata::PkgData
         file::String
+        inclusion::FileInfo
         reads::Vector{Vector{Symbol}}
         call_paths::Union{Nothing,Set{Vector{Symbol}}}
         defines_type_or_method::Bool
@@ -2155,6 +2156,19 @@ end
         return ex
     end
 
+    """Return the header of a type definition, such as `Name{T} <: Super`, or `nothing` for other expressions."""
+    function type_header(@nospecialize(definition::Any))
+        isa(definition, Expr) && definition.head in (:struct, :abstract, :primitive) || return nothing
+        return definition.args[definition.head === :struct ? 2 : 1]
+    end
+
+    """Add to `names` the globals that a top-level assignment or type definition binds."""
+    function add_bound_names!(names::Set{Symbol}, ex::Expr)
+        source = unwrap(ex)
+        name = type_name(type_header(wrapped_definition(source)))
+        return name isa Symbol ? push!(names, name) : add_assigned_names!(names, source)
+    end
+
     """Check whether a type wrapper preserves its declaration even without extracted signatures."""
     function transparent_type_wrapper(mod::Module, @nospecialize(reference::Any), world::UInt)
         if reference isa GlobalRef
@@ -2175,7 +2189,8 @@ end
     function type_reads(ex::Expr, mod::Module, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
         source = unwrap(ex)
         definition = wrapped_definition(source)
-        isa(definition, Expr) && definition.head in (:struct, :abstract, :primitive) || return nothing
+        header = type_header(definition)
+        header === nothing && return nothing
         if isexpr(source, :macrocall) && definitions === nothing
             world = Base.get_world_counter()
             wrapper = source
@@ -2184,7 +2199,6 @@ end
                 wrapper = unwrap(wrapper.args[end])
             end
         end
-        header = definition.args[definition.head === :struct ? 2 : 1]
         name = type_name(header)
         if isexpr(source, :macrocall) && definitions !== nothing
             any(info -> info isa TypeInfo && info.typname.module === mod && info.typname.name === name, definitions) ||
@@ -2403,33 +2417,104 @@ end
         return reached
     end
 
-    """Find top-level assignments, type definitions and method signatures in package and source order."""
+    """
+    Find top-level assignments, type definitions and method signatures in the order in which the packages evaluate them.
+    """
     function global_assignments(packages::AbstractVector{PkgData})
         assignments = GlobalAssignment[]
         for pkgdata in packages
-            defaultmode = default_revise_mode(pkgdata)
-            for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
-                for (mod, exs_infos) in fileinfo.mod_exs_infos
-                    revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
-                    for (rex, definitions) in exs_infos
-                        reads = assignment_reads(rex.ex)
-                        defines_type_or_method = reads === nothing
-                        if defines_type_or_method
-                            reads = type_reads(rex.ex, mod, definitions)
-                            reads === nothing && (reads = method_reads(rex.ex, definitions))
-                        end
-                        (reads === nothing || isempty(reads)) && continue
-                        runs = !defines_type_or_method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
-                        call_paths = runs ? Set{Vector{Symbol}}() : nothing
-                        if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
-                            call_paths = nothing
-                        end
-                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, defines_type_or_method))
-                    end
-                end
+            visited = BitSet()
+            for idx in eachindex(pkgdata.fileinfos)
+                add_file_assignments!(assignments, visited, pkgdata, idx)
             end
         end
         return assignments
+    end
+
+    """
+    Append the assignments and definitions of the file at `idx`.
+    Read each file that it includes at the position of the `include` line. Skip the files in `visited`.
+    """
+    function add_file_assignments!(assignments::AbstractVector{GlobalAssignment}, visited::AbstractSet{Int},
+            pkgdata::PkgData, idx::Int)::Nothing
+        idx in visited && return nothing
+        push!(visited, idx)
+        file = String(srcfiles(pkgdata)[idx])
+        inclusion = fileinfo(pkgdata, idx)
+        defaultmode = default_revise_mode(pkgdata)
+        for (mod, exs_infos) in inclusion.mod_exs_infos
+            evaluates = revise_mode(mod, defaultmode) in (:eval, :evalassign)
+            for (rex, definitions) in exs_infos
+                reads = assignment_reads(rex.ex)
+                defines_type_or_method = reads === nothing
+                if defines_type_or_method
+                    reads = type_reads(rex.ex, mod, definitions)
+                    reads === nothing && (reads = method_reads(rex.ex, definitions))
+                end
+                if reads === nothing
+                    for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, rex.ex)
+                        for child in fileindices(pkgdata, path)
+                            includemodule(pkgdata, child) === destination &&
+                                add_file_assignments!(assignments, visited, pkgdata, child)
+                        end
+                    end
+                    continue
+                end
+                evaluates && !isempty(reads) || continue
+                runs = !defines_type_or_method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
+                call_paths = runs ? Set{Vector{Symbol}}() : nothing
+                if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
+                    call_paths = nothing
+                end
+                push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, file, inclusion, reads, call_paths, defines_type_or_method))
+            end
+        end
+        return nothing
+    end
+
+    """
+    Load the lines of the edited packages and of the packages that use them.
+    A package that nobody has edited can hold its source in its precompile cache alone.
+    """
+    function load_dependent_sources!(packages::AbstractVector{PkgData},
+            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::Nothing
+        affected = Set(PkgId(pkgdata) for (pkgdata, _, _, _, _, _) in parsed)
+        for pkgdata in packages
+            id = PkgId(pkgdata)
+            id in affected || any(in(affected), pkgdata.requirements) || continue
+            push!(affected, id)
+            for (file, inclusion) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+                is_requires_file(file) || isempty(inclusion.cachefile) || !is_not_populated(inclusion) ||
+                    try_parse_from_cache!(pkgdata, file, inclusion)
+            end
+        end
+        return nothing
+    end
+
+    """
+    Extract the signatures of the files with a type or method that reads a global of an edited line.
+    Extraction reads the current value of a global. So the old signatures, which the revision
+    deletes, are lost once the global changes.
+    """
+    function extract_dependent_sigs!(packages::AbstractVector{PkgData},
+            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::Nothing
+        rebound = Set{Symbol}()
+        for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+            mod_exs_infos_new isa ModuleExprsInfos || continue
+            for (lines, others) in ((mod_exs_infos_old, mod_exs_infos_new), (mod_exs_infos_new, mod_exs_infos_old))
+                for (mod, exs_infos) in lines, rex in keys(exs_infos)
+                    haskey(get(others, mod, empty_exs_infos), rex) || add_bound_names!(rebound, rex.ex)
+                end
+            end
+        end
+        isempty(rebound) && return nothing
+        for (; exs_infos, rex, pkgdata, file, inclusion, reads, defines_type_or_method) in global_assignments(packages)
+            any(path -> any(in(rebound), path), reads) || continue
+            add_bound_names!(rebound, rex.ex)
+            defines_type_or_method && exs_infos[rex] === nothing &&
+                maybe_extract_sigs_or_queue_error!(pkgdata, file, inclusion)
+        end
+        return nothing
     end
 
     """
@@ -2450,20 +2535,9 @@ end
         Base.get_world_counter() == world && return revision_errors
         # Only a redefined type or an evaluated assignment changes a global that a type or a method signature reads.
         rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
-        # A dependent package can still have unparsed initializers in its precompile cache.
-        packages = packages_in_load_order()
-        affected = Set(PkgId(pkgdata) for (pkgdata, _, _, _, _, _) in parsed)
-        for pkgdata in packages
-            id = PkgId(pkgdata)
-            id in affected || any(in(affected), pkgdata.requirements) || continue
-            push!(affected, id)
-            for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
-                is_requires_file(file) || isempty(fi.cachefile) || !is_not_populated(fi) || try_parse_from_cache!(pkgdata, file)
-            end
-        end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
-        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
+        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type_or_method) in global_assignments(packages_in_load_order())
             defines_type_or_method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
@@ -2515,6 +2589,8 @@ end
         return revision_errors
     end
 else
+    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = nothing
+    load_dependent_sources!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = nothing
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
             ::UInt, ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
@@ -3241,6 +3317,13 @@ function _revise(; throw::Bool=false)
                 pkgdata, file, idx = entry[1], entry[2], entry[3]
                 !any(o -> o[1] === pkgdata && o[2] == file && o[3] == idx, orphans)
             end
+        end
+
+        # Read the old signatures that the edited globals fix, before those globals change.
+        if __bpart__[] && !isempty(parsed)
+            packages = packages_in_load_order()
+            load_dependent_sources!(packages, parsed)
+            extract_dependent_sigs!(packages, parsed)
         end
 
         # Apply the deletions

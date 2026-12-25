@@ -4904,6 +4904,48 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("types follow the aliases of other files")
+        @testset "types follow the aliases of other files" begin
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "AliasFiles", "src")
+                mkpath(dn)
+                put(file::AbstractString, lines::AbstractString...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
+                put("AliasFiles.jl", "module AliasFiles", "include(\"rows.jl\")", "include(\"aliases.jl\")",
+                    "struct Holder; row::Alias; end", "include(\"readers.jl\")", "end")
+                put("rows.jl", "const Row = Int")
+                put("aliases.jl", "const Alias = Row")
+                put("readers.jl", "struct Checked; content::Any; Checked(row::Row) = new(row); end",
+                    "accepts(row::Alias) = :row", "accepts(holder::Holder) = :holder", "accepts(text::String) = :text")
+                sleep(mtimedelay)
+                @eval using AliasFiles
+                sleep(mtimedelay)
+                latest(name::Symbol) = @invokelatest getglobal(AliasFiles, name)
+                pkgdata = Revise.pkgdatas[Base.PkgId(AliasFiles)]
+                readers = pkgdata.fileinfos[findfirst(endswith("readers.jl"), Revise.srcfiles(pkgdata))]
+                @test !readers.extracted[]   # The revision must read the old signatures before `Row` changes.
+                for Row in (Float64, Int8)
+                    put("rows.jl", "const Row = $Row")
+                    @yry()
+                    @test isempty(Revise.queue_errors)
+                    @test latest(:Alias) === Row
+                    # The parent file defines `Holder` after the line that includes `aliases.jl`.
+                    @test fieldtype(latest(:Holder), :row) === Row
+                    @test (@invokelatest latest(:Checked)(Row(1))).content === Row(1)
+                    @test_throws MethodError @invokelatest latest(:Checked)(1)
+                    @test length(@invokelatest methods(latest(:Checked))) == 1
+                    accepts = latest(:accepts)
+                    @test length(@invokelatest methods(accepts)) == 3
+                    @test (@invokelatest accepts(Row(1))) === :row
+                    @test (@invokelatest accepts(@invokelatest latest(:Holder)(Row(1)))) === :holder
+                end
+            finally
+                rm_precompile("AliasFiles")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("files stay in include order")
         @testset "files stay in include order" begin
             # A constant in a file that an earlier revision included is recomputed before the

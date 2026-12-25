@@ -58,10 +58,12 @@ end
 ```
 
 Revise then evaluates again the constants, types and method signatures that name `MyVec`.
-It reads these names from the source, so it misses a definition that does not show them:
+It reads the names and their order from the source, so it misses these definitions:
 
 - a method or type that a loop over `@eval` or a macro writes;
-- a type whose field type comes from a function call, such as `v::storage(Int)`, after an edit of that function.
+- a type whose field type comes from a function call, such as `v::storage(Int)`, after an edit of that function;
+- a definition that names an alias of a submodule in the same file. Revise reads the submodule after the
+  rest of the file. Put the submodule in its own file to avoid this limit.
 
 As a workaround, call [`revise`](@ref) on the module. It evaluates all definitions of the module
 again and picks up the new bindings.

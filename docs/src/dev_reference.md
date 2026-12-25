@@ -144,23 +144,24 @@ Revise.evaluate_worklist!
 Revise.finish_worklist!
 ```
 
-### Re-evaluating binding dependencies
-
-```@autodocs
-Modules = [Revise]
-Filter = item -> item isa Function && nameof(item) in (
-    :method_reads, :wrapped_definition, :transparent_type_wrapper, :type_reads, :type_name,
-    :add_constructor_argument_reads!, :add_constructor_reads!, :add_member_reads!,
-    :add_call_paths!, :assigns_function, :in_base, :runs_changed_code, :calls_changed,
-    :methods_at, :global_assignments, :reeval_dependent_assignments!,
-)
-```
-
 Revise pins its own method dispatch to the world age captured at initialization, so that
 revising a method Revise itself uses cannot disrupt its machinery mid-operation.
 
 ```@docs
 Revise.advance_world!
+```
+
+### Re-evaluating binding dependencies
+
+```@autodocs
+Modules = [Revise]
+Filter = item -> item isa Function && nameof(item) in (
+    :method_reads, :wrapped_definition, :type_header, :add_bound_names!, :transparent_type_wrapper,
+    :type_reads, :type_name, :add_constructor_argument_reads!, :add_constructor_reads!, :add_member_reads!,
+    :add_call_paths!, :assigns_function, :in_base, :runs_changed_code, :calls_changed,
+    :methods_at, :global_assignments, :add_file_assignments!, :load_dependent_sources!,
+    :extract_dependent_sigs!, :reeval_dependent_assignments!,
+)
 ```
 
 ### Caching the definition of methods
