@@ -2352,20 +2352,24 @@ end
     """Return whether `mod` belongs to `Base` or `Core`."""
     in_base(mod::Module) = Base.moduleroot(mod) in (Base, Core)
 
+    """Return whether `callee` is a bound function, type or object from outside `Base` and `Core`."""
+    function is_revisable(@nospecialize(callee::Any))
+        described = callee isa Type ? Base.unwrap_unionall(callee) : typeof(callee)
+        return !(callee isa UnboundGlobal) && described isa DataType && !in_base(parentmodule(described))
+    end
+
     const CallWorlds = @NamedTuple{receiver::Type, seen::UInt, latest::UInt}
 
     """
     Return whether a call of `callee` can run other code at world `latest` than at world `seen`.
     Julia ends the validity of compiled code when a method or constant that it uses changes, so
     this covers the functions that `callee` calls, as far as inference resolved the calls.
-    Return `false` for the functions and types of `Base` and `Core`.
     """
     function runs_changed_code(@nospecialize(callee::Any), seen::UInt, latest::UInt,
             checks::AbstractDict{CallWorlds,Bool})
         seen == latest && return false
-        described = callee isa Type ? Base.unwrap_unionall(callee) : typeof(callee)
-        described isa DataType && !in_base(parentmodule(described)) || return false
-        receiver = callee isa Type ? Type{<:callee} : described
+        is_revisable(callee) || return false
+        receiver = callee isa Type ? Type{<:callee} : typeof(callee)
         return get!(checks, (; receiver, seen, latest)) do
             calls_changed(Tuple{receiver,Vararg{Any}}, seen, latest) ||
                 calls_changed(Tuple{typeof(Core.kwcall),Any,receiver,Vararg{Any}}, seen, latest)
@@ -2451,7 +2455,8 @@ end
                     reads = type_reads(rex.ex, mod, definitions)
                     reads === nothing && (reads = method_reads(rex.ex, definitions))
                 end
-                if reads === nothing || !defines_type_or_method
+                # An anonymous function includes nothing until something calls it.
+                if (reads === nothing || !defines_type_or_method) && !assigns_function(rex.ex)
                     for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, rex.ex)
                         for child in fileindices(pkgdata, path)
                             includemodule(pkgdata, child) === destination &&
@@ -2472,28 +2477,30 @@ end
     end
 
     """
-    Load the lines of the edited packages and of the packages that use them.
+    Load the lines of the edited packages and of the packages that use them. Return these packages in load order.
     A package that nobody has edited can hold its source in its precompile cache alone.
     """
-    function load_dependent_sources!(packages::AbstractVector{PkgData},
-            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::Nothing
+    function load_dependent_sources!(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
         affected = Set(PkgId(pkgdata) for (pkgdata, _, _, _, _, _) in parsed)
-        for pkgdata in packages
+        dependents = PkgData[]
+        for pkgdata in packages_in_load_order()
             id = PkgId(pkgdata)
             id in affected || any(in(affected), pkgdata.requirements) || continue
             push!(affected, id)
+            push!(dependents, pkgdata)
             for (file, inclusion) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 is_requires_file(file) || isempty(inclusion.cachefile) || !is_not_populated(inclusion) ||
                     try_parse_from_cache!(pkgdata, file, inclusion)
             end
         end
-        return nothing
+        return dependents
     end
 
     """
     Extract the signatures of the files with a type or method that reads a global which the revision can change.
-    These globals are the ones that an edited line binds, the constants that a call computes, and
-    the globals that read one of them.
+    These globals are the ones that an edited line binds, the constants that a function from outside
+    `Base` computes, and the globals that read one of them.
+    `packages` holds the edited packages and the packages that use them.
     Extraction reads the current value of a global. So the old signatures, which the revision
     deletes, are lost once the global changes.
     """
@@ -2512,9 +2519,11 @@ end
             end
         end
         edited || return nothing
-        for (; exs_infos, rex, pkgdata, file, inclusion, reads, call_paths, defines_type_or_method) in global_assignments(packages)
-            # An edited function can change each constant that a call computes.
-            call_paths === nothing && !any(path -> any(in(rebound), path), reads) && continue
+        world = Base.get_world_counter()
+        for (; mod, exs_infos, rex, pkgdata, file, inclusion, reads, call_paths, defines_type_or_method) in global_assignments(packages)
+            # An edited function can change each constant that it computes, also through other functions.
+            any(path -> any(in(rebound), path), reads) ||
+                (call_paths !== nothing && any(path -> is_revisable(global_path_value(world, mod, path)), call_paths)) || continue
             add_bound_names!(rebound, rex.ex)
             defines_type_or_method && exs_infos[rex] === nothing &&
                 maybe_extract_sigs_or_queue_error!(pkgdata, file, inclusion)
@@ -2595,7 +2604,7 @@ end
     end
 else
     extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = nothing
-    load_dependent_sources!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = nothing
+    load_dependent_sources!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = PkgData[]
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
             ::UInt, ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
@@ -3325,11 +3334,7 @@ function _revise(; throw::Bool=false)
         end
 
         # Read the old signatures that the edited globals fix, before those globals change.
-        if __bpart__[] && !isempty(parsed)
-            packages = packages_in_load_order()
-            load_dependent_sources!(packages, parsed)
-            extract_dependent_sigs!(packages, parsed)
-        end
+        __bpart__[] && !isempty(parsed) && extract_dependent_sigs!(load_dependent_sources!(parsed), parsed)
 
         # Apply the deletions
         retractions = Retraction[]

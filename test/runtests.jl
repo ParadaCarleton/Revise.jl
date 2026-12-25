@@ -4913,18 +4913,29 @@ end
                 mkpath(dn)
                 put(file::AbstractString, lines::AbstractString...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
                 put_rows(Row::Type) = computed ? put("rows.jl", "rowtype() = $Row", "const Row = rowtype()") : put("rows.jl", "const Row = $Row")
-                put("$name.jl", "module $name", "include(\"rows.jl\")", (computed ? "const LOADED = " : "") * "include(\"aliases.jl\")",
-                    "struct Holder; row::Alias; end", "include(\"readers.jl\")", "end")
+                put("$name.jl", "module $name", "const LATER = () -> include(\"aliases.jl\")", "include(\"rows.jl\")",
+                    (computed ? "const LOADED = " : "") * "include(\"aliases.jl\")", "struct Holder; row::Alias; end",
+                    "include(\"readers.jl\")", "include(\"fixed.jl\")", "end")
                 put_rows(Int)
                 put("aliases.jl", "const ALIAS_RUNS = Ref(0)", "const Alias = Row")
                 put("readers.jl", "struct Checked; content::Any; Checked(row::Row) = new(row); end",
                     "accepts(row::Alias) = :row", "accepts(holder::Holder) = :holder", "accepts(text::String) = :text")
+                put("fixed.jl", "const Fixed = identity(Int)", "fixed(row::Fixed) = row")
+                bystander_dir = joinpath(testdir, "Bystander$name", "src")
+                mkpath(bystander_dir)
+                write(joinpath(bystander_dir, "Bystander$name.jl"),
+                    "module Bystander$name\nrowtype() = Int\nconst Row = rowtype()\naccepts(row::Row) = row\nend\n")
                 sleep(mtimedelay)
                 package = Base.require(@__MODULE__, Symbol(name))
+                bystander = Base.require(@__MODULE__, Symbol("Bystander", name))
                 sleep(mtimedelay)
                 latest(name::Symbol) = @invokelatest getglobal(package, name)
                 pkgdata = Revise.pkgdatas[Base.PkgId(package)]
-                readers = pkgdata.fileinfos[findfirst(endswith("readers.jl"), Revise.srcfiles(pkgdata))]
+                record(file::AbstractString) = pkgdata.fileinfos[findfirst(endswith(file), Revise.srcfiles(pkgdata))]
+                readers = record("readers.jl")
+                bystander_data = Revise.pkgdatas[Base.PkgId(bystander)]
+                Revise.try_parse_from_cache!(bystander_data, only(Revise.srcfiles(bystander_data)))
+                @test length(first(values(only(bystander_data.fileinfos).mod_exs_infos))) >= 3   # Its lines are loaded.
                 @test !readers.extracted[]   # The revision must read the old signatures before `Row` changes.
                 kept = latest(:ALIAS_RUNS)
                 for Row in (Float64, Int8)
@@ -4943,8 +4954,12 @@ end
                     @test (@invokelatest accepts(Row(1))) === :row
                     @test (@invokelatest accepts(@invokelatest latest(:Holder)(Row(1)))) === :holder
                 end
+                # The edits cannot change these signatures.
+                @test !record("fixed.jl").extracted[]
+                @test !only(bystander_data.fileinfos).extracted[]
             finally
                 rm_precompile(name)
+                rm_precompile("Bystander$name")
                 pop!(LOAD_PATH)
             end
         end
