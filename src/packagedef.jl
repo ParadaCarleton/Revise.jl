@@ -2209,13 +2209,16 @@ end
     """Return whether `mod` belongs to `Base` or `Core`."""
     in_base(mod::Module) = Base.moduleroot(mod) in (Base, Core)
 
+    const CallWorlds = @NamedTuple{receiver::Type, seen::UInt, latest::UInt}
+
     """
     Return whether a call of `callee` can run other code at world `latest` than at world `seen`.
     Julia ends the validity of compiled code when a method or constant that it uses changes, so
     this covers the functions that `callee` calls, as far as inference resolved the calls.
     Return `false` for the functions and types of `Base` and `Core`.
     """
-    function runs_changed_code(@nospecialize(callee::Any), seen::UInt, latest::UInt)
+    function runs_changed_code(@nospecialize(callee::Any), seen::UInt, latest::UInt,
+            checks::AbstractDict{CallWorlds,Bool})
         seen == latest && return false
         if callee isa Type
             unwrapped = Base.unwrap_unionall(callee)
@@ -2225,8 +2228,10 @@ end
             receiver = typeof(callee)
             in_base(parentmodule(receiver)) && return false
         end
-        return calls_changed(Tuple{receiver,Vararg{Any}}, seen, latest) ||
-            calls_changed(Tuple{typeof(Core.kwcall),Any,receiver,Vararg{Any}}, seen, latest)
+        return get!(checks, (; receiver, seen, latest)) do
+            calls_changed(Tuple{receiver,Vararg{Any}}, seen, latest) ||
+                calls_changed(Tuple{typeof(Core.kwcall),Any,receiver,Vararg{Any}}, seen, latest)
+        end
     end
 
     """Check for replaced methods or invalidated compiled calls matching `signature`."""
@@ -2328,6 +2333,7 @@ end
             end
         end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
+        checks = Dict{CallWorlds,Bool}()
         for (; mod, exs_infos, rex, pkgdata, file, reads, callees, method) in global_assignments(packages)
             method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
@@ -2337,7 +2343,7 @@ end
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
                 before === after && return callees !== nothing && (before isa Function || path in callees) &&
-                    runs_changed_code(before, seen, latest)
+                    runs_changed_code(before, seen, latest, checks)
                 return !(method && before isa Type && before in handled_types &&
                     global_path_value(redefined_world, mod, path) === after)
             end

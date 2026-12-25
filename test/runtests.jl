@@ -5027,7 +5027,9 @@ end
                 sleep(mtimedelay)
                 binding(constant::Symbol) = @invokelatest getglobal(CalledFunctions, constant)
                 initial_world = Base.get_world_counter()
-                @test !Revise.runs_changed_code(binding(:helper), initial_world, initial_world)
+                code_checks = Dict{Revise.CallWorlds,Bool}()
+                @test !Revise.runs_changed_code(binding(:helper), initial_world, initial_world, code_checks)
+                @test isempty(code_checks)
                 function test_constants(helper::Function, scale::Integer)
                     @test isempty(Revise.queue_errors)
                     @test binding(:DIRECT) == helper(1)
@@ -5052,6 +5054,11 @@ end
                 write(source_file, source_code)
                 @yry()
                 test_constants(n -> 10n, 2)
+                revised_world = Base.get_world_counter()
+                for _ in 1:2
+                    @test Revise.runs_changed_code(binding(:helper), initial_world, revised_world, code_checks)
+                end
+                @test length(code_checks) == 1
                 @test kept === (binding(:REGISTRY), binding(:LATER))
                 @test binding(:current_setting) == 42
                 table = binding(:TABLE)
