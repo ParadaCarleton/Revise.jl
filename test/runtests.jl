@@ -5015,6 +5015,8 @@ end
                 @eval using CalledFunctions
                 sleep(mtimedelay)
                 binding(constant::Symbol) = @invokelatest getglobal(CalledFunctions, constant)
+                initial_world = Base.get_world_counter()
+                @test !Revise.runs_changed_code(binding(:helper), initial_world, initial_world)
                 function test_constants(helper, scale::Int)
                     @test isempty(Revise.queue_errors)
                     @test binding(:DIRECT) == helper(1)
