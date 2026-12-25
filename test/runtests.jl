@@ -4976,6 +4976,8 @@ end
 
     if Revise.__bpart__[] && do_test("constants follow the functions they call")
         @testset "constants follow the functions they call" begin
+            callees = OrderedSet{Vector{Symbol}}()
+            @test [:helper] in Revise.add_callees!(callees, :(helper.(1:2)))
             test_directory = newtestdir()
             try
                 name = "CalledFunctions"
@@ -5017,7 +5019,7 @@ end
                 binding(constant::Symbol) = @invokelatest getglobal(CalledFunctions, constant)
                 initial_world = Base.get_world_counter()
                 @test !Revise.runs_changed_code(binding(:helper), initial_world, initial_world)
-                function test_constants(helper, scale::Int)
+                function test_constants(helper::Function, scale::Integer)
                     @test isempty(Revise.queue_errors)
                     @test binding(:DIRECT) == helper(1)
                     @test binding(:TABLE) == helper.(1:3)

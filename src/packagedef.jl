@@ -2160,8 +2160,8 @@ end
         return reads
     end
 
-    # Add the path of each callee in `ex`: `f` in `f(x)`, `f{T}(x)` and `f.(x)`.
-    function add_callees!(callees::Set{Vector{Symbol}}, @nospecialize(ex))
+    """Add the paths of callees in direct, parametric, and broadcast calls."""
+    function add_callees!(callees::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
         isa(ex, Expr) && ex.head !== :quote || return callees
         if ex.head === :call || (isexpr(ex, :., 2) && isexpr(ex.args[2], :tuple))
             callee = ex.args[1]
@@ -2177,7 +2177,7 @@ end
         return callees
     end
 
-    # Whether the top-level assignment `ex` binds an anonymous function, whose body does not run yet.
+    """Return whether `ex` assigns an anonymous function directly."""
     function assigns_function(ex::Expr)
         ex = unwrap(ex)
         while isa(ex, Expr) && ex.head in (:const, :global, :(=))
@@ -2206,6 +2206,7 @@ end
         return value
     end
 
+    """Return whether `mod` belongs to `Base` or `Core`."""
     in_base(mod::Module) = Base.moduleroot(mod) in (Base, Core)
 
     """
@@ -2214,7 +2215,7 @@ end
     this covers the functions that `callee` calls, as far as inference resolved the calls.
     Return `false` for the functions and types of `Base` and `Core`.
     """
-    function runs_changed_code(@nospecialize(callee), seen::UInt, latest::UInt)
+    function runs_changed_code(@nospecialize(callee::Any), seen::UInt, latest::UInt)
         seen == latest && return false
         if callee isa Type
             unwrapped = Base.unwrap_unionall(callee)
@@ -2228,7 +2229,7 @@ end
             calls_changed(Tuple{typeof(Core.kwcall),Any,receiver,Vararg{Any}}, seen, latest)
     end
 
-    # Whether a compiled call that matches `signature` at world `seen` runs other code at world `latest`.
+    """Check for replaced methods or invalidated compiled calls matching `signature`."""
     function calls_changed(@nospecialize(signature::Type), seen::UInt, latest::UInt)
         before = methods_at(signature, seen)
         isempty(before) && return false
@@ -2259,7 +2260,7 @@ end
         return false
     end
 
-    # The methods outside `Base` and `Core` that a call with `signature` can reach at `world`.
+    """Find methods outside `Base` and `Core` matching `signature` at `world`."""
     function methods_at(@nospecialize(signature::Type), world::UInt)
         reached = Set{Method}()
         matches = Base._methods_by_ftype(signature, -1, world)
