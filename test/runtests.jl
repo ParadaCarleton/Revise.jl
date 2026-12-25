@@ -4808,8 +4808,8 @@ end
             try
                 dn = joinpath(testdir, "IncludeOrder", "src")
                 mkpath(dn)
-                put(file, lines...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
-                put_module(includes...) = put("IncludeOrder.jl", "module IncludeOrder", "struct Answer{T}; content::T; end", includes..., "end")
+                put(file::AbstractString, lines::AbstractString...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
+                put_module(includes::AbstractString...) = put("IncludeOrder.jl", "module IncludeOrder", "struct Answer{T}; content::T; end", includes..., "end")
                 recorded_files() = basename.(Revise.srcfiles(Revise.pkgdatas[Base.PkgId(IncludeOrder)]))
                 looped = "foreach(include, (\"looped.jl\",))"   # Revise cannot read this path from the source.
                 put_module("include(\"types.jl\")", looped, "include(\"readers.jl\")")
@@ -5117,7 +5117,9 @@ end
         pass = Revise.RevisionPass(; revision_errors, reeval_list=Base.IdSet{Union{Method,Type}}(),
             handled_types=Base.IdSet{Type}(), world, predictions=Revise.TypePredictions(), throw=false)
         @test Revise.evaluate_worklist!(pass) === nothing
-        push!(pass.reincluded, Revise.PkgData(Base.PkgId(nothing, "NoIncludes"), nothing))
+        pkgdata = Revise.PkgData(Base.PkgId(nothing, "NoIncludes"), nothing)
+        @test isempty(Revise.scan_include_order(pass, pkgdata, view(pass.worklist, :)))
+        push!(pass.reincluded, pkgdata)
         Revise.sort_inclusions!(pass)
         @test isempty(pass.reincluded)
     end

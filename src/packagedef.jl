@@ -2206,7 +2206,7 @@ end
             latest = Base.get_world_counter()
             # A redefined type already re-evaluated the methods that dispatch on it. Those that name it
             # through an alias read the old type then, unless the alias was already recomputed.
-            function changed(path)
+            function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
                 before === after && return false
                 return !(method && before isa Type && before in handled_types &&
@@ -2556,12 +2556,11 @@ function duplicate_methods()
     return nothing
 end
 
-# The files of `pkgdata` in `include` order, as indices into `pkgdata.fileinfos`, found
-# statically from the current sources (`current` holds the pending parses of files in
-# the revision under way; see `source_view`). A file not reached from an earlier file
-# (the package's root, or a file whose `include` names a non-literal path) starts a new
-# traversal, placed after the file recorded before it.
-function include_order(pkgdata::PkgData, current::Dict{Tuple{String,Int},ModuleExprsInfos})
+"""
+Return file indices in the include order inferred from stored and pending source.
+Place an inclusion with no known parent after its previous neighbor.
+"""
+function include_order(pkgdata::PkgData, current::AbstractDict{Tuple{String,Int},ModuleExprsInfos})
     order = Int[]
     visited = Set{Int}()
     for idx in eachindex(pkgdata.fileinfos)
@@ -2577,7 +2576,7 @@ end
 Return the include order of `pkgdata`, with the pending sources of `entries`.
 Return `nothing` and log the error when the scan of its sources fails, or throw it if `pass.throw`.
 """
-function scan_include_order(pass::RevisionPass, pkgdata::PkgData, entries::Vector{RevisionEntry})::Union{Nothing,Vector{Int}}
+function scan_include_order(pass::RevisionPass, pkgdata::PkgData, entries::AbstractVector{RevisionEntry})::Union{Nothing,Vector{Int}}
     current = Dict{Tuple{String,Int},ModuleExprsInfos}(
         (entry.file, entry.idx) => entry.mod_exs_infos for entry in entries if entry.pkgdata === pkgdata)
     try
@@ -2610,8 +2609,9 @@ function sort_inclusions!(pass::RevisionPass)::Nothing
     return nothing
 end
 
-function include_order!(order::Vector{Int}, visited::Set{Int}, pkgdata::PkgData,
-                        current::Dict{Tuple{String,Int},ModuleExprsInfos}, idx::Int)
+"""Append file indices in depth-first include order. Visit each inclusion once."""
+function include_order!(order::AbstractVector{Int}, visited::AbstractSet{Int}, pkgdata::PkgData,
+                        current::AbstractDict{Tuple{String,Int},ModuleExprsInfos}, idx::Int)
     idx in visited && return order
     push!(visited, idx)
     push!(order, idx)
