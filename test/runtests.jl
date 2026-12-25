@@ -4905,30 +4905,34 @@ end
     end
 
     if Revise.__bpart__[] && do_test("types follow the aliases of other files")
-        @testset "types follow the aliases of other files" begin
+        @testset "types follow the aliases of other files (computed = $computed)" for computed in (false, true)
             testdir = newtestdir()
+            name = computed ? "ComputedAliasFiles" : "AliasFiles"
             try
-                dn = joinpath(testdir, "AliasFiles", "src")
+                dn = joinpath(testdir, name, "src")
                 mkpath(dn)
                 put(file::AbstractString, lines::AbstractString...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
-                put("AliasFiles.jl", "module AliasFiles", "include(\"rows.jl\")", "include(\"aliases.jl\")",
+                put_rows(Row::Type) = computed ? put("rows.jl", "rowtype() = $Row", "const Row = rowtype()") : put("rows.jl", "const Row = $Row")
+                put("$name.jl", "module $name", "include(\"rows.jl\")", (computed ? "const LOADED = " : "") * "include(\"aliases.jl\")",
                     "struct Holder; row::Alias; end", "include(\"readers.jl\")", "end")
-                put("rows.jl", "const Row = Int")
-                put("aliases.jl", "const Alias = Row")
+                put_rows(Int)
+                put("aliases.jl", "const ALIAS_RUNS = Ref(0)", "const Alias = Row")
                 put("readers.jl", "struct Checked; content::Any; Checked(row::Row) = new(row); end",
                     "accepts(row::Alias) = :row", "accepts(holder::Holder) = :holder", "accepts(text::String) = :text")
                 sleep(mtimedelay)
-                @eval using AliasFiles
+                package = Base.require(@__MODULE__, Symbol(name))
                 sleep(mtimedelay)
-                latest(name::Symbol) = @invokelatest getglobal(AliasFiles, name)
-                pkgdata = Revise.pkgdatas[Base.PkgId(AliasFiles)]
+                latest(name::Symbol) = @invokelatest getglobal(package, name)
+                pkgdata = Revise.pkgdatas[Base.PkgId(package)]
                 readers = pkgdata.fileinfos[findfirst(endswith("readers.jl"), Revise.srcfiles(pkgdata))]
                 @test !readers.extracted[]   # The revision must read the old signatures before `Row` changes.
+                kept = latest(:ALIAS_RUNS)
                 for Row in (Float64, Int8)
-                    put("rows.jl", "const Row = $Row")
+                    put_rows(Row)
                     @yry()
                     @test isempty(Revise.queue_errors)
                     @test latest(:Alias) === Row
+                    @test latest(:ALIAS_RUNS) === kept   # The revision does not include the file again.
                     # The parent file defines `Holder` after the line that includes `aliases.jl`.
                     @test fieldtype(latest(:Holder), :row) === Row
                     @test (@invokelatest latest(:Checked)(Row(1))).content === Row(1)
@@ -4940,7 +4944,7 @@ end
                     @test (@invokelatest accepts(@invokelatest latest(:Holder)(Row(1)))) === :holder
                 end
             finally
-                rm_precompile("AliasFiles")
+                rm_precompile(name)
                 pop!(LOAD_PATH)
             end
         end

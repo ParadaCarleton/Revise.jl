@@ -130,6 +130,7 @@ Revise.hold_cache!
 Revise.cache_snapshot_is_valid
 Revise.cached_source_is_current
 Revise.include_targets
+Revise.add_include_targets!
 Revise.maybe_add_includes_to_pkgdata!
 Revise.RevisionEntry
 Revise.RevisionPass

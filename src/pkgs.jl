@@ -507,8 +507,8 @@ function ordered_include_targets(pkgdata::PkgData, file::AbstractString, mod_exs
     return targets
 end
 
-# Append the `(path, module)` inclusions of the top-level expression `ex` of `file` in `mod`.
-function add_include_targets!(targets::Vector{Tuple{String,Module}}, pkgdata::PkgData, file::AbstractString,
+"""Append the `(path, module)` inclusions in the expression `ex`, which `file` evaluates in `mod`."""
+function add_include_targets!(targets::AbstractVector{Tuple{String,Module}}, pkgdata::PkgData, file::AbstractString,
                               mod::Module, @nospecialize(ex))
     dir = splitdir(String(file)::String)[1]
     for (inc, modarg) in collect_includes!(Tuple{String,Any}[], ex)

@@ -927,7 +927,7 @@ end
     end
 
     # Collect top-level assignment targets without descending into local scopes.
-    function add_assigned_names!(names::Set{Symbol}, @nospecialize(ex))
+    function add_assigned_names!(names::AbstractSet{Symbol}, @nospecialize(ex))
         isa(ex, Expr) || return names
         if is_doc_expr(ex)
             return add_assigned_names!(names, ex.args[4])
@@ -953,7 +953,7 @@ end
         return names
     end
 
-    function add_assignment_target!(names::Set{Symbol}, @nospecialize(lhs))
+    function add_assignment_target!(names::AbstractSet{Symbol}, @nospecialize(lhs))
         if lhs isa Symbol
             push!(names, lhs)
         elseif isexpr(lhs, :(::), 2)
@@ -2163,7 +2163,7 @@ end
     end
 
     """Add to `names` the globals that a top-level assignment or type definition binds."""
-    function add_bound_names!(names::Set{Symbol}, ex::Expr)
+    function add_bound_names!(names::AbstractSet{Symbol}, ex::Expr)
         source = unwrap(ex)
         name = type_name(type_header(wrapped_definition(source)))
         return name isa Symbol ? push!(names, name) : add_assigned_names!(names, source)
@@ -2451,16 +2451,15 @@ end
                     reads = type_reads(rex.ex, mod, definitions)
                     reads === nothing && (reads = method_reads(rex.ex, definitions))
                 end
-                if reads === nothing
+                if reads === nothing || !defines_type_or_method
                     for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, rex.ex)
                         for child in fileindices(pkgdata, path)
                             includemodule(pkgdata, child) === destination &&
                                 add_file_assignments!(assignments, visited, pkgdata, child)
                         end
                     end
-                    continue
                 end
-                evaluates && !isempty(reads) || continue
+                evaluates && reads !== nothing && !isempty(reads) || continue
                 runs = !defines_type_or_method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
                 call_paths = runs ? Set{Vector{Symbol}}() : nothing
                 if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
@@ -2492,24 +2491,30 @@ end
     end
 
     """
-    Extract the signatures of the files with a type or method that reads a global of an edited line.
+    Extract the signatures of the files with a type or method that reads a global which the revision can change.
+    These globals are the ones that an edited line binds, the constants that a call computes, and
+    the globals that read one of them.
     Extraction reads the current value of a global. So the old signatures, which the revision
     deletes, are lost once the global changes.
     """
     function extract_dependent_sigs!(packages::AbstractVector{PkgData},
             parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::Nothing
         rebound = Set{Symbol}()
+        edited = false
         for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
             mod_exs_infos_new isa ModuleExprsInfos || continue
             for (lines, others) in ((mod_exs_infos_old, mod_exs_infos_new), (mod_exs_infos_new, mod_exs_infos_old))
                 for (mod, exs_infos) in lines, rex in keys(exs_infos)
-                    haskey(get(others, mod, empty_exs_infos), rex) || add_bound_names!(rebound, rex.ex)
+                    haskey(get(others, mod, empty_exs_infos), rex) && continue
+                    edited = true
+                    add_bound_names!(rebound, rex.ex)
                 end
             end
         end
-        isempty(rebound) && return nothing
-        for (; exs_infos, rex, pkgdata, file, inclusion, reads, defines_type_or_method) in global_assignments(packages)
-            any(path -> any(in(rebound), path), reads) || continue
+        edited || return nothing
+        for (; exs_infos, rex, pkgdata, file, inclusion, reads, call_paths, defines_type_or_method) in global_assignments(packages)
+            # An edited function can change each constant that a call computes.
+            call_paths === nothing && !any(path -> any(in(rebound), path), reads) && continue
             add_bound_names!(rebound, rex.ex)
             defines_type_or_method && exs_infos[rex] === nothing &&
                 maybe_extract_sigs_or_queue_error!(pkgdata, file, inclusion)
