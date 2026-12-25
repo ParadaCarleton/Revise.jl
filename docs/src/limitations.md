@@ -182,6 +182,10 @@ only string-literal paths and literal destination-module names, as in
 `Base.include(Sub, "file.jl")`. Computed paths (for example, from a loop, variable,
 or constant) are not recognized.
 
+Revise takes the order of a package's files from the same literal paths. A file with a
+computed path keeps its place after the file recorded before it. If you move a literal
+`include` across a computed one, restart Julia so that Revise records the new order.
+
 #### Precompilation by another process can discard Revise's baseline
 
 For a precompiled package, Revise reads the "before" state of a source file from the
