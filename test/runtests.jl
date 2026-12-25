@@ -6322,18 +6322,20 @@ end
 
     do_test("Rewritten precompile cache") && @testset "Rewritten precompile cache" begin
         testdir = newtestdir()
-        dn = joinpath(testdir, "RewrittenCache", "src")
-        mkpath(dn)
-        write(joinpath(dn, "RewrittenCache.jl"), """
-            module RewrittenCache
-            include("a.jl")
-            include("b.jl")
-            include("c.jl")
+        for name in ("RewrittenCache", "SweptEdit")
+            mkpath(joinpath(testdir, name, "src"))
+            write(joinpath(testdir, name, "src", "$name.jl"), """
+                module $name
+                include("a.jl")
+                include("b.jl")
+                include("c.jl")
+                end
+                """)
+            for file in ("a", "b", "c")
+                write(joinpath(testdir, name, "src", "$file.jl"), "$(file)fun() = 1\n")
             end
-            """)
-        write(joinpath(dn, "a.jl"), "afun() = 1\n")
-        write(joinpath(dn, "b.jl"), "bfun() = 1\n")
-        write(joinpath(dn, "c.jl"), "cfun() = 1\n")
+        end
+        dn = joinpath(testdir, "RewrittenCache", "src")
         sleep(mtimedelay)
         @eval using RewrittenCache
         @latestworld
@@ -6377,8 +6379,15 @@ end
 
         # An edit that a rebuild sweeps into the cache leaves no baseline for that file:
         # no revision is attempted, and the loss is reported rather than guessed at.
-        # (A file already revised once holds its baseline in memory and is unaffected;
-        # c.jl has not been revised, so the cache is still its only baseline.)
+        # (The first revision of a package puts the baseline of each file in memory, so only a
+        # package without a revision still depends on its cache.)
+        @eval using SweptEdit
+        @latestworld
+        M = SweptEdit
+        dn = joinpath(testdir, "SweptEdit", "src")
+        id = Base.PkgId(M)
+        pkgdata = Revise.pkgdatas[id]
+        pkgdata.cacheio = nothing
         sleep(mtimedelay)
         write(joinpath(dn, "c.jl"), "cfun() = 2\n")
         sleep(mtimedelay)
@@ -6391,7 +6400,7 @@ end
         err, _ = Revise.queue_errors[(pkgdata, joinpath("src", "c.jl"))]
         @test err isa Revise.StaleCacheError
         @test occursin("cannot be revised", sprint(showerror, err))
-        # a.jl and b.jl kept their baselines, so they still revise normally
+        # The rebuilt cache holds the source of a.jl that this session loaded, so a.jl still revises.
         sleep(mtimedelay)
         write(joinpath(dn, "a.jl"), "afun() = 42\n")
         @yry()
@@ -6399,6 +6408,7 @@ end
         empty!(Revise.rewritten_caches)
         empty!(Revise.queue_errors)
         rm_precompile("RewrittenCache")
+        rm_precompile("SweptEdit")
         pop!(LOAD_PATH)
     end
 

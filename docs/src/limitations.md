@@ -90,8 +90,10 @@ assignment names. This check misses two kinds of edit:
 
 For these, call [`revise`](@ref) on the module, or edit the line of the constant.
 
-An assignment that runs again makes a new value. If your session filled the old value, for
-example a cache, the new one starts empty.
+A constant that runs again gets a new value. If your session filled the old value, for
+example a cache, the new one starts empty. Revise compares whole functions: an edit of
+`make_cache(::String)` also runs `const CACHE = make_cache(1)` again. A global without `const`
+keeps its value, because your session can have set it.
 
 #### [Code already running in a task (including `Threads.@spawn`)](@id world-age-tasks)
 
