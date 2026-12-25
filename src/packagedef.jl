@@ -1869,7 +1869,7 @@ end
 """
 Append to `ordered` the tracked dependencies of `pkgdata`, then `pkgdata`, without the packages in `visited`.
 """
-function visit_package!(ordered::Vector{PkgData}, visited::Set{PkgId}, pkgdata::PkgData)::Nothing
+function visit_package!(ordered::AbstractVector{PkgData}, visited::AbstractSet{PkgId}, pkgdata::PkgData)::Nothing
     id = PkgId(pkgdata)
     id in visited && return nothing
     push!(visited, id)
