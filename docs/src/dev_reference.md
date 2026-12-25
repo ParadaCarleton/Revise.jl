@@ -102,6 +102,8 @@ Revise.remove_callback
 
 ```@docs
 Revise.revise_file_now
+Revise.include_order
+Revise.include_order!
 Revise.redefine_bindings!
 Revise.old_methods_with
 Revise.closures_to_rebuild
@@ -129,6 +131,8 @@ Revise.include_targets
 Revise.maybe_add_includes_to_pkgdata!
 Revise.RevisionEntry
 Revise.RevisionPass
+Revise.scan_include_order
+Revise.sort_inclusions!
 Revise.evaluate_rounds!
 Revise.record_entry!
 Revise.is_waiting
