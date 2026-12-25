@@ -1881,13 +1881,16 @@ function visit_package!(ordered::AbstractVector{PkgData}, visited::AbstractSet{P
     return nothing
 end
 
+const ReplayedExpression = @NamedTuple{expressions::ExprsInfos, expression::RelocatableExpr}
+
 """
 Reevaluate the methods and types selected in `reeval_list` at `world`.
 Reevaluate fresh methods with an obsolete type from `handled_types` in their signatures.
+Record successfully replayed expressions in `replayed`, if supplied.
 """
 function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String}},
         reeval_list::AbstractSet{<:Union{Method,Type}}, handled_types::AbstractSet{<:Type},
-        world::UInt, worker_ps::AbstractVector)
+        world::UInt, worker_ps::AbstractVector; replayed::Union{Nothing,AbstractSet{ReplayedExpression}}=nothing)
     reeval_infos = ReevalInfo[]
     evaluated_world = Base.get_world_counter()
     replaced_names = [(Base.unwrap_unionall(handled_type)::DataType).name for handled_type in handled_types]
@@ -1960,7 +1963,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
         end
     end
     failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
-    evaluated_type_expressions = IdSet{@NamedTuple{expressions::ExprsInfos, expression::RelocatableExpr}}()
+    evaluated_type_expressions = IdSet{ReplayedExpression}()
     for (; reeval, mod, exs_infos, rex, pkgdata, file) in reeval_infos
         reeval isa Type || continue
         type_expression = (; expressions=exs_infos, expression=rex)
@@ -1972,6 +1975,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                 newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
                 exs_infos[rex] = newexinfos
                 replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                replayed === nothing || push!(replayed, type_expression)
             catch err
                 # Re-evaluation failed, likely due to type incompatibility
                 # Clear exs_infos cache for this `rex` so that we will retry evaluation when methods become compatible
@@ -2016,6 +2020,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                 newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
                 exs_infos[rex] = newexinfos
                 replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                replayed === nothing || push!(replayed, (; expressions=exs_infos, expression=rex))
             catch err
                 # Re-evaluation failed, likely due to type incompatibility
                 # Clear exs_infos cache for this `rex` so that we will retry evaluation when methods become compatible
@@ -2088,6 +2093,7 @@ Base.@kwdef mutable struct RevisionPass
     const predictions::TypePredictions
     const throw::Bool
     const reincluded::IdSet{PkgData} = IdSet{PkgData}()
+    const replayed::IdSet{ReplayedExpression} = IdSet{ReplayedExpression}()
     round::Int = 0
     interrupt::Bool = false
     const dropped::Set{DroppedExpression} = Set{DroppedExpression}()
@@ -2394,11 +2400,13 @@ end
             # A redefined type already re-evaluated the types that hold it and the methods that dispatch
             # on it. Those that name it through an alias read the old type then, unless the alias was
             # already recomputed.
+            already_replayed = (defines_type || method) && pass !== nothing &&
+                (; expressions=exs_infos, expression=rex) in pass.replayed
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
                 before === after && return call_paths !== nothing && (before isa Function || path in call_paths) &&
                     runs_changed_code(before, seen, latest, checks)
-                return !((defines_type || method) && before isa Type && before in handled_types &&
+                return !(already_replayed && before isa Type && before in handled_types &&
                     global_path_value(redefined_world, mod, path) === after)
             end
             any(changed, reads) || continue
@@ -3263,7 +3271,7 @@ function _revise(; throw::Bool=false)
         end
         # `reeval_list` also includes surviving duplicate definitions (issue #1105).
         if !isempty(reeval_list) || !isempty(handled_types)
-            redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps)
+            redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps; replayed=pass.replayed)
         end
         redefined_world = Base.get_world_counter()
         # Assignments whose unchanged source reads a struct or constant redefined above.

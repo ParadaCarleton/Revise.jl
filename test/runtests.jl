@@ -4807,7 +4807,7 @@ end
                 dn = joinpath(testdir, "TypeReads", "src")
                 mkpath(dn)
                 fn = joinpath(dn, "TypeReads.jl")
-                source(row::AbstractString) = """
+                source(row::AbstractString, schema_field::AbstractString) = """
                     module TypeReads
                     const Row = $row
                     const Rows = Vector{Row}
@@ -4820,6 +4820,12 @@ end
                         content::Any
                         Checked(row::Row) = new(row)
                     end
+                    struct Schema; content::$schema_field; end
+                    struct SchemaHolder; content::fieldtype(Schema, 1); end
+                    struct CheckedSchema
+                        content::Any
+                        CheckedSchema(content::fieldtype(Schema, 1)) = new(content)
+                    end
                     struct Bounded{T<:Rows}; content::T; end
                     struct RowReader <: Reader{Row} end
                     abstract type RowsReader <: Reader{Rows} end
@@ -4828,14 +4834,14 @@ end
                     const HOLDERS = Holder[]
                     end
                     """
-                write(fn, source("@NamedTuple{a::Int}"))
+                write(fn, source("@NamedTuple{a::Int}", "Int"))
                 sleep(mtimedelay)
                 @eval using TypeReads
                 sleep(mtimedelay)
                 latest(name::Symbol) = @invokelatest getglobal(TypeReads, name)
                 kept = latest(:Kept)
                 for (text, row) in ("@NamedTuple{a::Int, b::Float64}" => (; a=1, b=2.0), "@NamedTuple{a::Int}" => (; a=1), "Int8" => Int8(3))
-                    write(fn, source(text))
+                    write(fn, source(text, "Int16"))
                     @yry()
                     @test isempty(Revise.queue_errors)
                     Row = typeof(row)
@@ -4845,6 +4851,9 @@ end
                     @test (@invokelatest latest(:Defaults)()).rows isa Vector{Row}
                     @test (@invokelatest latest(:Checked)(row)).content === row
                     @test length(@invokelatest methods(latest(:Checked))) == 1
+                    @test fieldtype(latest(:SchemaHolder), :content) === Int16
+                    @test (@invokelatest latest(:CheckedSchema)(Int16(1))).content === Int16(1)
+                    @test_throws MethodError @invokelatest latest(:CheckedSchema)(1)
                     @test latest(:Bounded).var.ub === Vector{Row}
                     @test supertype(latest(:RowReader)) === latest(:Reader){Row}
                     @test supertype(latest(:RowsReader)) === latest(:Reader){Vector{Row}}
@@ -4857,7 +4866,7 @@ end
                 # A new spelling of the same alias keeps every type.
                 names = (:Holder, :Outer, :Defaults, :Checked, :Bounded, :RowReader, :RowsReader, :Kept)
                 before = latest.(names)
-                write(fn, source("Union{Int8}"))
+                write(fn, source("Union{Int8}", "Int16"))
                 @yry()
                 @test latest.(names) === before
             finally
