@@ -1852,6 +1852,12 @@ function find_superseded_types!(replaced_names::AbstractVector{Core.TypeName},
     return superseded
 end
 
+"""Return the tracked packages in the order in which Julia loaded them, so that a dependency precedes its users."""
+function packages_in_load_order()::Vector{PkgData}
+    order = Dict{Module,Int}(mod => position for (position, mod) in enumerate(Base.loaded_modules_array()))
+    return sort!(collect(PkgData, values(pkgdatas)); by=pkgdata -> get(order, get(Base.loaded_modules, PkgId(pkgdata), nothing), typemax(Int)))
+end
+
 """
 Reevaluate the methods and types selected in `reeval_list` at `world`.
 Reevaluate fresh methods with an obsolete type from `handled_types` in their signatures.
@@ -1887,7 +1893,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
     # type information as well as index information to `pkgdatas` into the `CodeTracking.method_info` cache,
     # and updating `CodeTracking.ex_info` in sync with `pkgdatas` updates,
     # then performing lookups to `CodeTracking.ex_info` instead
-    for (_, pkgdata) in pkgdatas
+    for pkgdata in packages_in_load_order()
         for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
             for (mod, exs_infos) in fileinfo.mod_exs_infos
                 for (rex, exinfos) in exs_infos
@@ -2152,10 +2158,8 @@ end
     # The tracked top-level assignments of modules whose mode evaluates assignments, in load
     # order: packages as Julia loaded them, then files and expressions in source order.
     function global_assignments()
-        order = Dict{Module,Int}(mod => i for (i, mod) in enumerate(Base.loaded_modules_array()))
-        rank(pkgdata::PkgData) = get(order, get(Base.loaded_modules, PkgId(pkgdata), nothing), typemax(Int))
         assignments = GlobalAssignment[]
-        for pkgdata in sort!(collect(values(pkgdatas)); by=rank)
+        for pkgdata in packages_in_load_order()
             defaultmode = default_revise_mode(pkgdata)
             for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 for (mod, exs_infos) in fileinfo.mod_exs_infos

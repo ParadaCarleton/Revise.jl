@@ -4845,6 +4845,38 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision across a chain of packages")
+        @testset "struct revision across a chain of packages" begin
+            # Each package holds a struct of the one before it. `pkgdatas` keeps them in no order.
+            testdir = newtestdir()
+            names = ["RevisedLink$letter" for letter in 'A':'P']
+            try
+                function put(name, lines...)
+                    mkpath(joinpath(testdir, name, "src"))
+                    write(joinpath(testdir, name, "src", "$name.jl"), join(("module $name", lines..., "end"), "\n") * "\n")
+                end
+                put(first(names), "struct Seat; content::Int; end", "make() = Seat(1)")
+                for (previous, name) in zip(names, names[2:end])
+                    put(name, "using $previous: $previous", "struct Seat; content::$previous.Seat; end", "make() = Seat($previous.make())")
+                end
+                sleep(mtimedelay)
+                packages = [Base.require(@__MODULE__, Symbol(name)) for name in names]
+                sleep(mtimedelay)
+                put(first(names), "struct Seat; content::Int8; end", "make() = Seat(1)")
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test @invokelatest(fieldtypes(@invokelatest(getglobal(first(packages), :Seat)))) == (Int8,)
+                for (previous, package) in zip(packages, packages[2:end])
+                    @test @invokelatest(fieldtypes(@invokelatest(getglobal(package, :Seat)))) == (@invokelatest(getglobal(previous, :Seat)),)
+                    @test @invokelatest(package.make()) isa @invokelatest(getglobal(package, :Seat))
+                end
+            finally
+                foreach(rm_precompile, names)
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("reordered includes evaluate before their consumers")
         @testset "reordered includes evaluate before their consumers" begin
             test_directory = newtestdir()

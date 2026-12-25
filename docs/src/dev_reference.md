@@ -104,6 +104,7 @@ Revise.remove_callback
 Revise.revise_file_now
 Revise.include_order
 Revise.include_order!
+Revise.packages_in_load_order
 Revise.redefine_bindings!
 Revise.old_methods_with
 Revise.closures_to_rebuild
