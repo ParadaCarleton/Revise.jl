@@ -2080,13 +2080,13 @@ end
 
 const DroppedExpression = @NamedTuple{mod::Module, rex::RelocatableExpr}
 
-"""The error and backtrace of each line whose signatures Revise could not extract."""
-const ExtractionErrors = Dict{@NamedTuple{mod::Module, rex::RelocatableExpr},Tuple{Any,Any}}
+"""The lines whose old signatures Revise could not extract, and the error to report once a revision changes one."""
+const UnreadableLines = Dict{@NamedTuple{mod::Module, rex::RelocatableExpr},StaleMethodError}
 
 """
 Store the files to evaluate in order and the state from the deletion stage.
 `reincluded` holds the packages whose `include` lines the revision changed.
-`extraction_errors` holds the lines whose old signatures are unknown.
+`unreadable` holds the lines whose old signatures are unknown.
 """
 Base.@kwdef mutable struct RevisionPass
     const worklist::Vector{RevisionEntry} = RevisionEntry[]
@@ -2096,7 +2096,7 @@ Base.@kwdef mutable struct RevisionPass
     const world::UInt
     const predictions::TypePredictions
     const throw::Bool
-    const extraction_errors::ExtractionErrors = ExtractionErrors()
+    const unreadable::UnreadableLines = UnreadableLines()
     const reincluded::IdSet{PkgData} = IdSet{PkgData}()
     const replayed::IdSet{ReplayedExpression} = IdSet{ReplayedExpression}()
     round::Int = 0
@@ -2313,13 +2313,9 @@ end
         return isexpr(ex, :->) || isexpr(ex, :function)
     end
 
-    """
-    Return `ex` without the functions that it defines, whose bodies wait for a call.
-    Keep the body of a `do` block, because the call that takes the block usually runs it at once.
-    """
+    """Return `ex` without the functions that it defines, whose bodies wait for a call."""
     function without_functions(@nospecialize(ex::Any))
         isa(ex, Expr) || return ex
-        ex.head === :do && return Expr(:block, without_functions(ex.args[1]), without_functions(ex.args[2].args[2]))
         ex.head in (:->, :function) || (ex.head === :(=) && is_method_signature(ex.args[1])) ? nothing :
             Expr(ex.head, map(without_functions, ex.args)...)
     end
@@ -2455,7 +2451,8 @@ end
                     reads === nothing && (reads = method_reads(rex.ex, definitions))
                 end
                 if reads === nothing || !defines_type_or_method
-                    for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, without_functions(rex.ex))
+                    for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, rex.ex)
+                        runs_include(pkgdata, file, mod, rex, path, destination) || continue
                         for child in fileindices(pkgdata, path)
                             includemodule(pkgdata, child) === destination &&
                                 add_file_assignments!(assignments, visited, pkgdata, child)
@@ -2472,6 +2469,19 @@ end
             end
         end
         return nothing
+    end
+
+    """
+    Return whether the `include` of `path` into `destination` in the line `rex` of `file` fixes when the file ran.
+    An `include` inside a function, such as a `do` block, counts only if no line includes the file directly.
+    """
+    function runs_include(pkgdata::PkgData, file::AbstractString, mod::Module, rex::RelocatableExpr,
+            path::AbstractString, destination::Module)::Bool
+        includes_directly(file, mod, rex) =
+            (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, without_functions(rex.ex))
+        return includes_directly(file, mod, rex) || !any(zip(srcfiles(pkgdata), pkgdata.fileinfos)) do (other, inclusion)
+            any(includes_directly(other, owner, line) for (owner, exs_infos) in inclusion.mod_exs_infos for line in keys(exs_infos))
+        end
     end
 
     """
@@ -2501,11 +2511,11 @@ end
     `packages` holds the edited packages and the packages that use them.
     Extraction reads the current value of a global. So the old signatures, which the revision
     deletes, are lost once the global changes.
-    Return the errors by line. An error matters only if the revision then changes a global of its line.
+    Return the lines that Revise could not read. They matter only if the revision then changes one of their globals.
     """
     function extract_dependent_sigs!(packages::AbstractVector{PkgData},
-            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::ExtractionErrors
-        errors = ExtractionErrors()
+            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::UnreadableLines
+        unreadable = UnreadableLines()
         rebound = Set{Symbol}()
         edited = false
         for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
@@ -2518,7 +2528,7 @@ end
                 end
             end
         end
-        edited || return errors
+        edited || return unreadable
         world = Base.get_world_counter()
         for (; mod, exs_infos, rex, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
             # An edited function can change each constant that it computes, also through other functions.
@@ -2538,10 +2548,10 @@ end
                 err isa InterruptException && rethrow()
                 bt = catch_backtrace()
                 log_caught(err, bt, "ExtractSigsFailed"; file, deltainfo=(mod, rex))
-                errors[(; mod, rex)] = (err, bt)
+                unreadable[(; mod, rex)] = StaleMethodError(err, bt)
             end
         end
-        return errors
+        return unreadable
     end
 
     """
@@ -2564,6 +2574,12 @@ end
         rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
+        function report!(pkgdata::PkgData, file::String, err::Exception, @nospecialize(bt::Any))
+            push!(revision_errors, (pkgdata, file))
+            queue_errors[(pkgdata, file)] = (err, bt)
+            push!(failures, (err, bt))
+            return nothing
+        end
         for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type_or_method) in global_assignments(packages_in_load_order())
             defines_type_or_method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
@@ -2584,8 +2600,6 @@ end
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
                 try
-                    unread = pass === nothing ? nothing : get(pass.extraction_errors, (; mod, rex), nothing)
-                    unread === nothing || throw(first(unread))   # The old methods of this line would stay.
                     if defines_type_or_method && (old = get(exs_infos, rex, nothing)) !== nothing
                         for info in old
                             info isa SigInfo && handle_method_deletion!(info, rex, survivors, latest)
@@ -2594,6 +2608,8 @@ end
                     newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
                     exs_infos[rex] = newexinfos
                     replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                    stale = pass === nothing ? nothing : get(pass.unreadable, (; mod, rex), nothing)
+                    stale === nothing || report!(pkgdata, file, stale, stale.backtrace)
                 catch err
                     # A later revision sees the deleted expression as new and evaluates it again.
                     delete!(exs_infos, rex)
@@ -2604,9 +2620,7 @@ end
                     # The retry of a waiting line evaluates it again and reports its error.
                     if pass === nothing || interrupted || !is_waiting(pass, mod, rex)
                         pass === nothing || push!(pass.dropped, (; mod, rex))
-                        push!(revision_errors, (pkgdata, file))
-                        queue_errors[(pkgdata, file)] = (err, bt)
-                        push!(failures, (err, bt))
+                        report!(pkgdata, file, err, bt)
                     end
                 end
             end
@@ -2617,7 +2631,7 @@ end
         return revision_errors
     end
 else
-    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = ExtractionErrors()
+    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = UnreadableLines()
     load_dependent_sources!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = PkgData[]
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
@@ -3116,8 +3130,9 @@ function record_entry!(pass::RevisionPass, entry::RevisionEntry)
     end
     if isempty(pending)
         realias_orphaned_bindings!(mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
-        # A failed re-evaluation of an unchanged line keeps its error.
-        (pkgdata, file) in pass.revision_errors || delete!(queue_errors, (pkgdata, file))
+        # A failed re-evaluation of an unchanged line keeps its error. Only a restart removes a stale method.
+        (pkgdata, file) in pass.revision_errors || first(get(queue_errors, (pkgdata, file), (nothing, nothing))) isa StaleMethodError ||
+            delete!(queue_errors, (pkgdata, file))
     else
         if pass.interrupt && (pkgdata, file) in pass.revision_errors
             interrupted_error, _ = queue_errors[(pkgdata, file)]
@@ -3348,8 +3363,8 @@ function _revise(; throw::Bool=false)
         end
 
         # Read the old signatures that the edited globals fix, before those globals change.
-        extraction_errors = __bpart__[] && !isempty(parsed) ?
-            extract_dependent_sigs!(load_dependent_sources!(parsed), parsed) : ExtractionErrors()
+        unreadable = __bpart__[] && !isempty(parsed) ?
+            extract_dependent_sigs!(load_dependent_sources!(parsed), parsed) : UnreadableLines()
 
         # Apply the deletions
         retractions = Retraction[]
@@ -3409,7 +3424,7 @@ function _revise(; throw::Bool=false)
         end
 
         # Do the evaluation
-        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, extraction_errors)
+        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, unreadable)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end

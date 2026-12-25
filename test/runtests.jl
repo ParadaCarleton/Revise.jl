@@ -4916,10 +4916,13 @@ end
                 put_rows(Row::Type; Guarded::Type=Int) = put("rows.jl", "guardedtype() = (READABLE[] = true; $Guarded)",
                     (initializer === nothing ? ("const Row = $Row",) : ("rowtype() = $Row", "const Row = $initializer"))...)
                 put("$name.jl", "module $name", "const LATER = () -> include(\"aliases.jl\")", "const LATEST = (() -> include(\"aliases.jl\"),)",
+                    "const CACHED = OncePerProcess{Any}() do; include(\"aliases.jl\"); end",
                     "include(\"rows.jl\")", (initializer === nothing ? "" : "const LOADED = ") * "include(\"aliases.jl\")", "struct Holder; row::Alias; end",
+                    "foreach(1:1) do _; include(\"looped.jl\"); end", "struct LoopedHolder; row::LoopedAlias; end",
                     "include(\"readers.jl\")", "include(\"fixed.jl\")", "end")
                 put_rows(Int)
                 put("aliases.jl", "const ALIAS_RUNS = Ref(0)", "const Alias = Row")
+                put("looped.jl", "const LoopedAlias = Row")
                 put("readers.jl", "struct Checked; content::Any; Checked(row::Row) = new(row); end",
                     "accepts(row::Alias) = :row", "accepts(holder::Holder) = :holder", "accepts(text::String) = :text")
                 put("fixed.jl", "const Fixed = identity(Int)", "fixed(row::Fixed) = row", "const READABLE = Ref(true)",
@@ -4950,6 +4953,7 @@ end
                     @test latest(:ALIAS_RUNS) === kept   # The revision does not include the file again.
                     # The parent file defines `Holder` after the line that includes `aliases.jl`.
                     @test fieldtype(latest(:Holder), :row) === Row
+                    @test fieldtype(latest(:LoopedHolder), :row) === Row
                     @test (@invokelatest latest(:Checked)(Row(1))).content === Row(1)
                     @test_throws MethodError @invokelatest latest(:Checked)(1)
                     @test length(@invokelatest methods(latest(:Checked))) == 1
@@ -4962,14 +4966,22 @@ end
                 definitions(info::Revise.FileInfo) = only(values(info.mod_exs_infos))
                 @test only(infos for (rex, infos) in definitions(record("fixed.jl")) if occursin("fixed(", string(rex.ex))) === nothing
                 @test all(isnothing, values(definitions(only(bystander_data.fileinfos))))
-                # This edit repairs the signature, but the old one is unknown, so its method would stay.
+                # This edit repairs the signature, but the old one is unknown, so its method stays.
                 put_rows(Int8; Guarded=Float64)
                 @yry()
                 @test latest(:READABLE)[]
-                @test basename.(last.(keys(Revise.queue_errors))) == ["fixed.jl"]
-                Revise.retry()
-                @test isempty(Revise.queue_errors)
                 @test (@invokelatest latest(:guarded)(1.0)) === 1.0
+                @test (@invokelatest latest(:guarded)(1)) === 1
+                stale = only(keys(Revise.queue_errors))
+                @test basename(last(stale)) == "fixed.jl"
+                Revise.retry()   # Only a restart removes the old method, so the error stays.
+                err, _ = Revise.queue_errors[stale]
+                @test err isa Revise.StaleMethodError
+                @test occursin("Restart Julia", sprint(showerror, err))
+                @test occursin("unreadable", sprint(showerror, err))
+                delete!(Revise.queue_errors, stale)
+                revise()
+                @test isempty(Revise.queue_errors)
             finally
                 rm_precompile(name)
                 rm_precompile("Bystander$name")

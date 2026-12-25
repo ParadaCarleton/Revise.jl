@@ -532,6 +532,26 @@ function Base.showerror(io::IO, ex::SignatureExtractionError)
     stacktrace === nothing || Base.show_backtrace(io, stacktrace)
 end
 
+"""
+    StaleMethodError(cause::Exception, backtrace)
+
+Reports a definition that Revise evaluated again without its old signature.
+`cause` and `backtrace` describe the failure to extract that signature.
+"""
+struct StaleMethodError <: Exception
+    cause::Exception
+    backtrace::Any
+end
+
+function Base.showerror(io::IO, err::StaleMethodError)
+    print(io, """
+        Revise evaluated a definition again, but could not read its old signature first.
+        The methods of the old definition can still run. Restart Julia to remove them.
+
+        caused by: """)
+    showerror(io, err.cause)
+end
+
 struct GitRepoException <: Exception
     filename::String
 end
