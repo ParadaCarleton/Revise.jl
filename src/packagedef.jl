@@ -466,7 +466,7 @@ and julia objects, and allows re-evaluation of code in the proper module scope.
 It is a dictionary indexed by PkgId:
 `pkgdatas[id]` returns a value of type [`Revise.PkgData`](@ref).
 """
-const pkgdatas = Dict{PkgId,PkgData}(NOPACKAGE => PkgData(NOPACKAGE))
+const pkgdatas = OrderedDict{PkgId,PkgData}(NOPACKAGE => PkgData(NOPACKAGE))
 
 # Accessors that take `revise_lock` for the duration of a single `pkgdatas`
 # operation. Use these (rather than touching `pkgdatas` directly) anywhere that
@@ -1853,6 +1853,35 @@ function find_superseded_types!(replaced_names::AbstractVector{Core.TypeName},
 end
 
 """
+Return tracked packages with recorded dependencies before their users.
+Use the order of Revise's load callbacks for packages without recorded dependencies.
+"""
+function packages_in_load_order()::Vector{PkgData}
+    ordered = PkgData[]
+    visited = Set{PkgId}()
+    for pkgdata in values(pkgdatas)
+        pkgdata === pkgdatas[NOPACKAGE] || visit_package!(ordered, visited, pkgdata)
+    end
+    visit_package!(ordered, visited, pkgdatas[NOPACKAGE])
+    return ordered
+end
+
+"""
+Append to `ordered` the tracked dependencies of `pkgdata`, then `pkgdata`, without the packages in `visited`.
+"""
+function visit_package!(ordered::AbstractVector{PkgData}, visited::AbstractSet{PkgId}, pkgdata::PkgData)::Nothing
+    id = PkgId(pkgdata)
+    id in visited && return nothing
+    push!(visited, id)
+    for requirement in pkgdata.requirements
+        dependency = get(pkgdatas, requirement, nothing)
+        dependency === nothing || visit_package!(ordered, visited, dependency)
+    end
+    push!(ordered, pkgdata)
+    return nothing
+end
+
+"""
 Reevaluate the methods and types selected in `reeval_list` at `world`.
 Reevaluate fresh methods with an obsolete type from `handled_types` in their signatures.
 """
@@ -1887,7 +1916,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
     # type information as well as index information to `pkgdatas` into the `CodeTracking.method_info` cache,
     # and updating `CodeTracking.ex_info` in sync with `pkgdatas` updates,
     # then performing lookups to `CodeTracking.ex_info` instead
-    for (_, pkgdata) in pkgdatas
+    for pkgdata in packages_in_load_order()
         for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
             for (mod, exs_infos) in fileinfo.mod_exs_infos
                 for (rex, exinfos) in exs_infos
@@ -2152,10 +2181,8 @@ end
     # The tracked top-level assignments of modules whose mode evaluates assignments, in load
     # order: packages as Julia loaded them, then files and expressions in source order.
     function global_assignments()
-        order = Dict{Module,Int}(mod => i for (i, mod) in enumerate(Base.loaded_modules_array()))
-        rank(pkgdata::PkgData) = get(order, get(Base.loaded_modules, PkgId(pkgdata), nothing), typemax(Int))
         assignments = GlobalAssignment[]
-        for pkgdata in sort!(collect(values(pkgdatas)); by=rank)
+        for pkgdata in packages_in_load_order()
             defaultmode = default_revise_mode(pkgdata)
             for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 for (mod, exs_infos) in fileinfo.mod_exs_infos

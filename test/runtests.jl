@@ -4845,6 +4845,41 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("struct revision across a chain of packages")
+        @testset "struct revision across a chain of packages (precompiled = $precompiled)" for precompiled in (true, false)
+            # Each package holds a struct from its dependency.
+            testdir = newtestdir()
+            prefix = precompiled ? "PrecompiledLink" : "SourceLoadedLink"
+            names = ["$prefix$letter" for letter in 'A':'P']
+            try
+                function put(name::AbstractString, lines::AbstractString...)
+                    mkpath(joinpath(testdir, name, "src"))
+                    source = join(("module $name", lines..., "end"), "\n") * "\n"
+                    write(joinpath(testdir, name, "src", "$name.jl"), precompiled ? source : "__precompile__(false)\n" * source)
+                end
+                put(first(names), "struct Seat; content::Int; end", "make() = Seat(1)")
+                for (previous, name) in zip(names, names[2:end])
+                    put(name, "using $previous: $previous", "struct Seat; content::$previous.Seat; end", "make() = Seat($previous.make())")
+                end
+                sleep(mtimedelay)
+                Base.require(@__MODULE__, Symbol(last(names)))
+                packages = [Base.require(@__MODULE__, Symbol(name)) for name in names]
+                sleep(mtimedelay)
+                put(first(names), "struct Seat; content::Int8; end", "make() = Seat(1)")
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test @invokelatest(fieldtypes(@invokelatest(getglobal(first(packages), :Seat)))) == (Int8,)
+                for (previous, package) in zip(packages, packages[2:end])
+                    @test @invokelatest(fieldtypes(@invokelatest(getglobal(package, :Seat)))) == (@invokelatest(getglobal(previous, :Seat)),)
+                    @test @invokelatest(package.make()) isa @invokelatest(getglobal(package, :Seat))
+                end
+            finally
+                foreach(rm_precompile, names)
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("reordered includes evaluate before their consumers")
         @testset "reordered includes evaluate before their consumers" begin
             test_directory = newtestdir()
