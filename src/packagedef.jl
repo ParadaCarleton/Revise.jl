@@ -2156,20 +2156,46 @@ end
         return ex
     end
 
+    """Check whether a type wrapper preserves its declaration even without extracted signatures."""
+    function transparent_type_wrapper(mod::Module, @nospecialize(reference::Any), world::UInt)
+        if reference isa GlobalRef
+            mod = reference.mod
+            reference = reference.name
+        end
+        path = global_path(reference)
+        path === nothing && return false
+        wrapper = global_path_value(world, mod, path)
+        return wrapper === Core.var"@doc" || wrapper === Base.var"@kwdef"
+    end
+
     """
     Return the global paths that fix the type defined in `ex`.
     These are the paths in its header, its field types and the signatures of its inner constructors.
     Return `nothing` when `ex` defines no type.
     """
-    function type_reads(ex::Expr)
-        definition = wrapped_definition(unwrap(ex))
+    function type_reads(ex::Expr, mod::Module, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
+        source = unwrap(ex)
+        definition = source
+        if isexpr(source, :macrocall) && definitions === nothing
+            world = Base.get_world_counter()
+            while isexpr(definition, :macrocall) && length(definition.args) >= 3 && definition.args[end] isa Expr
+                transparent_type_wrapper(mod, definition.args[1], world) || return nothing
+                definition = unwrap(definition.args[end])
+            end
+        else
+            definition = wrapped_definition(source)
+        end
         isa(definition, Expr) && definition.head in (:struct, :abstract, :primitive) || return nothing
         header = definition.args[definition.head === :struct ? 2 : 1]
+        name = type_name(header)
+        if isexpr(source, :macrocall) && definitions !== nothing
+            any(info -> info isa TypeInfo && info.typname.module === mod && info.typname.name === name, definitions) ||
+                return nothing
+        end
         reads = add_global_reads!(Set{Vector{Symbol}}(), header)
         definition.head === :struct && add_member_reads!(reads, definition.args[3])
         declaration = isexpr(header, :<:) ? header.args[1] : header
         locals = Set{Symbol}()
-        name = type_name(declaration)
         name isa Symbol && push!(locals, name)
         if isexpr(declaration, :curly)
             for parameter in @view declaration.args[2:end]
@@ -2391,7 +2417,7 @@ end
                         reads = assignment_reads(rex.ex)
                         defines_type = method = false
                         if reads === nothing
-                            reads = type_reads(rex.ex)
+                            reads = type_reads(rex.ex, mod, definitions)
                             defines_type = reads !== nothing
                         end
                         if reads === nothing

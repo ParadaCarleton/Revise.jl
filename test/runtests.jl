@@ -4802,13 +4802,15 @@ end
 
     if Revise.__bpart__[] && do_test("types follow the aliases that they read")
         @testset "types follow the aliases that they read" begin
-            @test isempty(Revise.type_reads(:(struct Scoped{Row}; row::Row; end)))
+            @test isempty(Revise.type_reads(:(struct Scoped{Row}; row::Row; end), @__MODULE__, nothing))
             scoped_reads = Revise.type_reads(:(struct ScopedConstructor
                 row::Int
                 ScopedConstructor(Row::Int) = new(Row)
                 ScopedConstructor(row::Rows) where {Rows<:AbstractVector} = new(length(row))
-            end))
+            end), @__MODULE__, nothing)
             @test Set(scoped_reads) == Set([[:Int], [:AbstractVector]])
+            fake_type = :(@discard_definition struct Ghost; row::Row; end)
+            @test Revise.type_reads(fake_type, @__MODULE__, nothing) === nothing
             testdir = newtestdir()
             try
                 dn = joinpath(testdir, "TypeReads", "src")
@@ -4818,6 +4820,11 @@ end
                     module TypeReads
                     const Row = $row
                     const Rows = Vector{Row}
+                    const WRAPPER_RUNS = Ref(0)
+                    macro discard_definition(ex)
+                        return :(WRAPPER_RUNS[] += 1)
+                    end
+                    @discard_definition struct Ghost; row::Row; end
                     abstract type Reader{T} end
                     "A documented struct."
                     struct Holder; row::Row; end
@@ -4860,6 +4867,7 @@ end
                     @test isempty(Revise.queue_errors)
                     Row = typeof(row)
                     @test latest(:Row) === Row
+                    @test latest(:WRAPPER_RUNS)[] == 1
                     @test fieldtype(latest(:Holder), :row) === Row
                     @test fieldtypes(latest(:Outer)) === (latest(:Holder), Vector{Row})
                     @test (@invokelatest latest(:Defaults)()).rows isa Vector{Row}
