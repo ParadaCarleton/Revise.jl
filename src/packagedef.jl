@@ -2272,11 +2272,10 @@ end
         return reached
     end
 
-    # The tracked top-level assignments of modules whose mode evaluates assignments, in load
-    # order: packages as Julia loaded them, then files and expressions in source order.
-    function global_assignments()
+    """Find top-level assignments and method signatures in package and source order."""
+    function global_assignments(packages::AbstractVector{PkgData})
         assignments = GlobalAssignment[]
-        for pkgdata in packages_in_load_order()
+        for pkgdata in packages
             defaultmode = default_revise_mode(pkgdata)
             for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 for (mod, exs_infos) in fileinfo.mod_exs_infos
@@ -2317,15 +2316,19 @@ end
         Base.get_world_counter() == world && return revision_errors
         # Only a redefined type or an evaluated assignment changes a global that a method signature reads.
         rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
-        # A file Revise never parsed can hold such a read; parse those of the revised packages
-        # whose source lies in a cache file. `@require` blocks have no cached source (#678).
-        for pkgdata in unique(first.(parsed))
+        # A dependent package can still have unparsed initializers in its precompile cache.
+        packages = packages_in_load_order()
+        affected = Set(PkgId(pkgdata) for (pkgdata, _, _, _, _, _) in parsed)
+        for pkgdata in packages
+            id = PkgId(pkgdata)
+            id in affected || any(in(affected), pkgdata.requirements) || continue
+            push!(affected, id)
             for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 is_requires_file(file) || isempty(fi.cachefile) || !is_not_populated(fi) || try_parse_from_cache!(pkgdata, file)
             end
         end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
-        for (; mod, exs_infos, rex, pkgdata, file, reads, callees, method) in global_assignments()
+        for (; mod, exs_infos, rex, pkgdata, file, reads, callees, method) in global_assignments(packages)
             method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()

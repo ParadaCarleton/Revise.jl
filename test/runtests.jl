@@ -5012,9 +5012,18 @@ end
                     current_setting = helper(1)
                     end
                     """
+                consumer_directory = joinpath(test_directory, "CalledFunctionsConsumer", "src")
+                mkpath(consumer_directory)
+                write(joinpath(consumer_directory, "CalledFunctionsConsumer.jl"), """
+                    module CalledFunctionsConsumer
+                    using CalledFunctions: table
+                    const TABLE = table(3)
+                    end
+                    """)
                 write(source_file, source_code)
                 sleep(mtimedelay)
                 @eval using CalledFunctions
+                @eval using CalledFunctionsConsumer
                 sleep(mtimedelay)
                 binding(constant::Symbol) = @invokelatest getglobal(CalledFunctions, constant)
                 initial_world = Base.get_world_counter()
@@ -5023,6 +5032,7 @@ end
                     @test isempty(Revise.queue_errors)
                     @test binding(:DIRECT) == helper(1)
                     @test binding(:TABLE) == helper.(1:3)
+                    @test Base.invokelatest(() -> CalledFunctionsConsumer.TABLE) == helper.(1:3)
                     @test binding(:TOTAL) == sum(helper, 1:3)
                     @test binding(:KEYED) == sum(helper, 1:2)
                     @test binding(:GRID).points == helper(6)
@@ -5061,6 +5071,7 @@ end
                 test_constants(n -> 10n, 3)
                 @test kept === (binding(:REGISTRY), binding(:LATER))
             finally
+                rm_precompile("CalledFunctionsConsumer")
                 rm_precompile("CalledFunctions")
                 pop!(LOAD_PATH)
             end
