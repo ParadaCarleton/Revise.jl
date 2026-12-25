@@ -2291,7 +2291,7 @@ end
                             method = true
                         end
                         (reads === nothing || isempty(reads)) && continue
-                        runs = !method && !assigns_function(rex.ex)
+                        runs = !method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
                         callees = add_callees!(Set{Vector{Symbol}}(), rex.ex)
                         push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, callees, runs, method))
                     end

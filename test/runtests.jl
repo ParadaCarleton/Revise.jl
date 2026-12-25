@@ -5007,6 +5007,7 @@ end
                     const NESTED = let n = 5; scaled(n) end
                     const LATER = n -> helper(n)
                     const REGISTRY = registry()
+                    current_setting = helper(1)
                     end
                     """
                 write(source_file, source_code)
@@ -5031,12 +5032,14 @@ end
                 test_constants(identity, 2)
                 # An edit leaves the constants alone that run none of the edited code.
                 push!(binding(:REGISTRY), 1)
+                Core.eval(CalledFunctions, :(current_setting = 42))
                 kept = (binding(:REGISTRY), binding(:LATER))
                 source_code = replace(source_code, "helper(n) = n\n" => "helper(n) = 10n\n")
                 write(source_file, source_code)
                 @yry()
                 test_constants(n -> 10n, 2)
                 @test kept === (binding(:REGISTRY), binding(:LATER))
+                @test binding(:current_setting) == 42
                 table = binding(:TABLE)
                 source_code = replace(source_code, "SCALE = 2" => "SCALE = 3")
                 write(source_file, source_code)
