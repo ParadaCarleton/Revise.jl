@@ -2118,8 +2118,7 @@ end
         file::String
         reads::Vector{Vector{Symbol}}
         call_paths::Union{Nothing,Set{Vector{Symbol}}}
-        defines_type::Bool   # a type definition, whose `reads` are those that fix the type
-        method::Bool   # a method definition, whose `reads` are those of its signature
+        defines_type_or_method::Bool
     end
 
     # The global paths that `ex` reads, or `nothing` when `ex` is no top-level assignment.
@@ -2175,17 +2174,16 @@ end
     """
     function type_reads(ex::Expr, mod::Module, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
         source = unwrap(ex)
-        definition = source
+        definition = wrapped_definition(source)
+        isa(definition, Expr) && definition.head in (:struct, :abstract, :primitive) || return nothing
         if isexpr(source, :macrocall) && definitions === nothing
             world = Base.get_world_counter()
-            while isexpr(definition, :macrocall) && length(definition.args) >= 3 && definition.args[end] isa Expr
-                transparent_type_wrapper(mod, definition.args[1], world) || return nothing
-                definition = unwrap(definition.args[end])
+            wrapper = source
+            while wrapper !== definition
+                transparent_type_wrapper(mod, wrapper.args[1], world) || return nothing
+                wrapper = unwrap(wrapper.args[end])
             end
-        else
-            definition = wrapped_definition(source)
         end
-        isa(definition, Expr) && definition.head in (:struct, :abstract, :primitive) || return nothing
         header = definition.args[definition.head === :struct ? 2 : 1]
         name = type_name(header)
         if isexpr(source, :macrocall) && definitions !== nothing
@@ -2415,22 +2413,18 @@ end
                     revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
                     for (rex, definitions) in exs_infos
                         reads = assignment_reads(rex.ex)
-                        defines_type = method = false
-                        if reads === nothing
+                        defines_type_or_method = reads === nothing
+                        if defines_type_or_method
                             reads = type_reads(rex.ex, mod, definitions)
-                            defines_type = reads !== nothing
-                        end
-                        if reads === nothing
-                            reads = method_reads(rex.ex, definitions)
-                            method = true
+                            reads === nothing && (reads = method_reads(rex.ex, definitions))
                         end
                         (reads === nothing || isempty(reads)) && continue
-                        runs = !method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
+                        runs = !defines_type_or_method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
                         call_paths = runs ? Set{Vector{Symbol}}() : nothing
                         if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
                             call_paths = nothing
                         end
-                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, defines_type, method))
+                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, defines_type_or_method))
                     end
                 end
             end
@@ -2469,14 +2463,14 @@ end
         end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
-        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type, method) in global_assignments(packages)
-            (defines_type || method) && !rebound && continue
+        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
+            defines_type_or_method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
             # A redefined type already re-evaluated the types that hold it and the methods that dispatch
             # on it. Those that name it through an alias read the old type then, unless the alias was
             # already recomputed.
-            already_replayed = (defines_type || method) && pass !== nothing &&
+            already_replayed = defines_type_or_method && pass !== nothing &&
                 (; expressions=exs_infos, expression=rex) in pass.replayed
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
@@ -2490,7 +2484,7 @@ end
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
                 try
-                    if (defines_type || method) && (old = get(exs_infos, rex, nothing)) !== nothing
+                    if defines_type_or_method && (old = get(exs_infos, rex, nothing)) !== nothing
                         for info in old
                             info isa SigInfo && handle_method_deletion!(info, rex, survivors, latest)
                         end

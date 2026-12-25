@@ -4887,6 +4887,10 @@ end
                     @test (@invokelatest which(latest(:Scoped), (Int,))) === scoped
                     @test (@invokelatest which(latest(:ScopedConstructor), (Int,))) === scoped_constructor
                 end
+                pkgdata = Revise.pkgdatas[Base.PkgId(TypeReads)]
+                assignments = Revise.global_assignments([pkgdata])
+                @test any(info -> info.defines_type_or_method && [:Holder] in info.reads, assignments)
+                @test any(info -> !info.defines_type_or_method && [:Holder] in info.reads, assignments)
                 # A new spelling of the same alias keeps every type.
                 names = (:Holder, :Outer, :Defaults, :Checked, :Bounded, :RowReader, :RowsReader, :Kept)
                 before = latest.(names)
