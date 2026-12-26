@@ -4974,6 +4974,46 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("constants follow the members of an enum")
+        @testset "constants follow the members of an enum" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "EnumTable", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "EnumTable.jl")
+                source_code(members::String) = """
+                    module EnumTable
+                    @enum Rank::Int8 $members
+                    const RANKS = Dict(string(rank) => rank for rank in instances(Rank))
+                    const LEVELS = length(instances(Rank))
+                    end
+                    """
+                function test_table(house::Int, levels::Int)
+                    @test isempty(Revise.queue_errors)
+                    @test Int(@invokelatest getglobal(EnumTable, :HOUSE)) == house
+                    @test Int((@invokelatest getglobal(EnumTable, :RANKS))["HOUSE"]) == house
+                    @test (@invokelatest getglobal(EnumTable, :LEVELS)) == levels
+                end
+                write(source_file, source_code("CLERK = 1 HOUSE = 2"))
+                sleep(mtimedelay)
+                @eval using EnumTable
+                sleep(mtimedelay)
+                test_table(2, 2)
+                # Julia keeps the type `Rank` when only its members change.
+                rank = EnumTable.Rank
+                for (members, house) in (("CLERK = 1 CABINET = 2 HOUSE = 3", 3), ("CLERK = 1 HOUSE = 2 CABINET = 3", 2))
+                    write(source_file, source_code(members))
+                    @yry()
+                    @test rank === @invokelatest getglobal(EnumTable, :Rank)
+                    test_table(house, 3)
+                end
+            finally
+                rm_precompile("EnumTable")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("constants follow the functions they call")
         @testset "constants follow the functions they call" begin
             call_paths = OrderedSet{Vector{Symbol}}()
