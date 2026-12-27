@@ -4812,6 +4812,7 @@ end
                 ("direct signature", "using .Old: Width", "using .New: Width", nothing),
                 ("package name shadowed locally", "using .Old", "using .Old\nusing Dates: Day as Width", "Width === Int8 ? Int8 : Int16"),
                 ("duplicate destination", "using .Old", "using .Old\nimport .New.Width, .Old.Width", "Width"),
+                ("same binding", "using .Old", "using .Old\nusing .Old: Width", "Width"),
                 ("new name", "", "using .New: Width", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
                 ("removed name", "using .Old: Width", "", "isdefined(@__MODULE__, :Width) ? Width : Int16"))
             testdir = newtestdir()
@@ -4844,15 +4845,21 @@ end
                 sleep(mtimedelay)
                 mod = @eval (using $(Symbol(package)); $(Symbol(package)))
                 sleep(mtimedelay)
+                pkgdata = Revise.pkgdatas[Base.PkgId(mod)]
+                readers_file = joinpath("src", "readers.jl")
+                @test !Revise.fileinfo(pkgdata, readers_file).parsed[]
                 @test @invokelatest(mod.reads(Int8(1))) === :reads
                 write(joinpath(dn, "imports.jl"), after * "\n")
                 @yry()
                 @test isempty(Revise.queue_errors)
+                loads_readers = name != "same binding"
+                @test Revise.fileinfo(pkgdata, readers_file).parsed[] === loads_readers
+                expected_type = loads_readers ? Int16 : Int8
                 if initializer !== nothing
-                    @test @invokelatest(getglobal(mod, :Size)) === Int16
+                    @test @invokelatest(getglobal(mod, :Size)) === expected_type
                 end
-                @test @invokelatest(mod.reads(Int16(1))) === :reads
-                @test only(@invokelatest(methods(mod.reads))).sig.parameters[2] === Int16
+                @test @invokelatest(mod.reads(expected_type(1))) === :reads
+                @test only(@invokelatest(methods(mod.reads))).sig.parameters[2] === expected_type
             finally
                 rm_precompile(package)
                 pop!(LOAD_PATH)
