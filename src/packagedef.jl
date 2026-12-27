@@ -2635,7 +2635,10 @@ end
     function extract_dependent_sigs!(packages::AbstractVector{PkgData}, edits::AbstractVector{<:NamedTuple})::UnreadableLines
         unreadable = UnreadableLines()
         rebound = Set{Symbol}()
-        foreach(edit -> add_bound_names!(rebound, edit.rex.ex), edits)
+        for edit in edits
+            add_bound_names!(rebound, edit.rex.ex)
+            add_imported_names!(rebound, unwrap(edit.rex.ex))
+        end
         world = Base.get_world_counter()
         for (; mod, exs_infos, rex, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
             # An edited function can change each constant that it computes, also through other functions.

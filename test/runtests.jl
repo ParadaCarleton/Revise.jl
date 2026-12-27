@@ -4801,11 +4801,12 @@ end
     end
 
     if Revise.__bpart__[] && do_test("constants in unparsed files follow a moved import")
-        @testset "constants in unparsed files follow a moved import ($name)" for (name, before, after) in (
-                ("listed name", "using .Old: size_type", "using .New: size_type"),
-                ("listed name in place of an exported one", "using .Old", "using .Old\nusing .New: size_type"),
-                ("renamed", "using .Old: size_type", "using .New: other_type as size_type"),
-                ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New"))
+        @testset "constants in unparsed files follow a moved import ($name)" for (name, before, after, initializer) in (
+                ("listed name", "using .Old: size_type", "using .New: size_type", "size_type()"),
+                ("listed name in place of an exported one", "using .Old", "using .Old\nusing .New: size_type", "size_type()"),
+                ("renamed", "using .Old: size_type", "using .New: other_type as size_type", "size_type()"),
+                ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New", "size_type()"),
+                ("type name", "using .Old: Width", "using .New: Width", "Width"))
             testdir = newtestdir()
             package = "MovedImport" * string(hash(name); base=62)
             try
@@ -4816,18 +4817,20 @@ end
                     module Old
                     export size_type
                     size_type() = Int8
+                    const Width = Int8
                     end
                     module New
                     export size_type
                     size_type() = Int16
                     other_type() = Int16
+                    const Width = Int16
                     end
                     include("imports.jl")
                     include("readers.jl")
                     end
                     """)
                 write(joinpath(dn, "imports.jl"), before * "\n")
-                write(joinpath(dn, "readers.jl"), "const Size = size_type()\nreads(::Size) = :reads\n")
+                write(joinpath(dn, "readers.jl"), "const Size = $initializer\nreads(::Size) = :reads\n")
                 sleep(mtimedelay)
                 mod = @eval (using $(Symbol(package)); $(Symbol(package)))
                 sleep(mtimedelay)
