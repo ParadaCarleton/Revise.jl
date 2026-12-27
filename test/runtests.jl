@@ -4800,6 +4800,58 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("inner functions that name a redefined struct through an alias")
+        @testset "inner functions that name a redefined struct through an alias" begin
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "InnerAlias", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "InnerAlias.jl")
+                src = """
+                    module InnerAlias
+                    struct Seat{T}; score::T; end
+                    const Alias{T} = Seat{T}
+                    first_score(seats) = first(seats).score
+                    in_do_block(one::T, seats) where {T} = map(seats) do seat::Alias{T}
+                        seat.score
+                    end
+                    in_arrow(seats) = map(seat::Alias -> seat.score, seats)
+                    in_tuple(seats) = map((seat::Alias, _::Int) -> seat.score, seats, eachindex(seats))
+                    in_function(seats) = map(function (seat::Alias); seat.score; end, seats)
+                    in_bound(seats) = map(function (seat::S,) where {S<:Alias}; seat.score; end, seats)
+                    function in_named(seats)
+                        read(seat::Alias) = seat.score
+                        return map(read, seats)
+                    end
+                    in_nested(seats) = map(_ -> map(seat::Alias -> seat.score, seats)[1], seats)
+                    make(score) = [Seat(score)]
+                    end
+                    """
+                readers = (:in_arrow, :in_tuple, :in_function, :in_bound, :in_named, :in_nested)
+                function check_scores()
+                    seats = @invokelatest InnerAlias.make(2.0)
+                    for reader in readers
+                        method = @invokelatest getglobal(InnerAlias, reader)
+                        @test @invokelatest(method(seats)) == [2.0]
+                    end
+                    @test @invokelatest(InnerAlias.in_do_block(1.0, seats)) == [2.0]
+                end
+                write(fn, src)
+                sleep(mtimedelay)
+                @eval using InnerAlias
+                sleep(mtimedelay)
+                check_scores()
+                write(fn, replace(src, "score::T; end" => "score::T; rank::Int; end", "[Seat(score)]" => "[Seat(score, 1)]"))
+                @yry()
+                @test isempty(Revise.queue_errors)
+                check_scores()
+            finally
+                rm_precompile("InnerAlias")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("types follow the aliases that they read")
         @testset "types follow the aliases that they read" begin
             @test isempty(Revise.type_reads(:(struct Scoped{Row}; row::Row; end), @__MODULE__, nothing))

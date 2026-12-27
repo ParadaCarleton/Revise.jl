@@ -2146,7 +2146,7 @@ end
     end
 
     """
-    Return the global paths read by the method signature in `ex`.
+    Return the global paths read by the method signature in `ex` and by the signatures of the functions in its body.
     Return `nothing` when `ex` has no method signature or a macro call recorded no methods.
     """
     function method_reads(ex::Expr, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
@@ -2157,7 +2157,37 @@ end
         uex = wrapped_definition(uex)
         isa(uex, Expr) && uex.head in (:function, :(=)) && !isempty(uex.args) || return nothing
         is_method_signature(uex.args[1]) || return nothing
-        return collect(add_global_reads!(Set{Vector{Symbol}}(), uex.args[1]))
+        reads = add_global_reads!(Set{Vector{Symbol}}(), uex.args[1])
+        foreach(argument -> add_inner_signature_reads!(reads, argument), @view uex.args[2:end])
+        return collect(reads)
+    end
+
+    """
+    Add the global paths in the signatures of the functions that `ex` defines, such as closures and `do` blocks.
+    Lowering fixes these signatures when it evaluates the method that holds them.
+    """
+    function add_inner_signature_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
+        isa(ex, Expr) && ex.head !== :quote || return reads
+        if ex.head in (:->, :function, :(=)) && is_method_signature(ex.args[1])
+            add_constructor_reads!(reads, ex.args[1])
+        elseif ex.head in (:->, :function)
+            add_anonymous_reads!(reads, ex.args[1])
+        end
+        foreach(argument -> add_inner_signature_reads!(reads, argument), ex.args)
+        return reads
+    end
+
+    """Add the type reads of an anonymous function's arguments and `where` bounds."""
+    function add_anonymous_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(signature::Any))
+        if isexpr(signature, :where)
+            foreach(bound -> add_global_reads!(reads, bound), @view signature.args[2:end])
+            add_anonymous_reads!(reads, signature.args[1])
+        elseif isexpr(signature, (:tuple, :block))
+            foreach(argument -> add_constructor_argument_reads!(reads, argument), signature.args)
+        else
+            add_constructor_argument_reads!(reads, signature)
+        end
+        return reads
     end
 
     """Return the definition in the last argument of wrappers such as `@inline` and `@kwdef`."""
