@@ -4829,6 +4829,8 @@ end
                         return map(read, seats)
                     end
                     in_nested(seats) = map(_ -> map(seat::Alias -> seat.score, seats)[1], seats)
+                    in_interpolation(seats) = :(result = \$(map(seat::Alias -> seat.score, seats)))
+                    inert_quote() = :(seat::Alias -> seat.score)
                     struct Reader
                         read::Function
                         Reader() = new((seat::Alias) -> seat.score)
@@ -4848,6 +4850,8 @@ end
                         @test @invokelatest(method(seats)) == [2.0]
                     end
                     @test @invokelatest(InnerAlias.in_do_block(1.0, seats)) == [2.0]
+                    interpolated = @invokelatest InnerAlias.in_interpolation(seats)
+                    @test interpolated == :(result = $([2.0]))
                     reader = @invokelatest InnerAlias.Reader()
                     default_reader = @invokelatest InnerAlias.DefaultReader()
                     @test @invokelatest(reader.read(only(seats))) == 2.0
@@ -4859,12 +4863,14 @@ end
                 sleep(mtimedelay)
                 check_scores()
                 original_scoped = (; anon=only(methods(InnerAlias.scoped_anon)), named=only(methods(InnerAlias.scoped_named)))
+                original_quoted = only(methods(InnerAlias.inert_quote))
                 write(fn, replace(src, "score::T; end" => "score::T; rank::Int; end", "[Seat(score)]" => "[Seat(score, 1)]"))
                 @yry()
                 @test isempty(Revise.queue_errors)
                 check_scores()
                 @test only(methods(InnerAlias.scoped_anon)) === original_scoped.anon
                 @test only(methods(InnerAlias.scoped_named)) === original_scoped.named
+                @test only(methods(InnerAlias.inert_quote)) === original_quoted
             finally
                 rm_precompile("InnerAlias")
                 pop!(LOAD_PATH)

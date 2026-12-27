@@ -2165,15 +2165,19 @@ end
     """
     Add the global paths in the signatures of the functions that `ex` defines, such as closures and `do` blocks.
     Lowering fixes these signatures when it evaluates the method that holds them.
+    Follow interpolations out of quoted code before reading their signatures.
     """
-    function add_inner_signature_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
-        isa(ex, Expr) && ex.head !== :quote || return reads
-        if ex.head in (:->, :function, :(=)) && is_method_signature(ex.args[1])
-            add_constructor_reads!(reads, ex.args[1])
-        elseif ex.head in (:->, :function)
-            add_anonymous_reads!(reads, ex.args[1])
+    function add_inner_signature_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any), quote_depth::Integer=0)
+        ex isa Expr || return reads
+        if iszero(quote_depth)
+            if ex.head in (:->, :function, :(=)) && is_method_signature(ex.args[1])
+                add_constructor_reads!(reads, ex.args[1])
+            elseif ex.head in (:->, :function)
+                add_anonymous_reads!(reads, ex.args[1])
+            end
         end
-        foreach(argument -> add_inner_signature_reads!(reads, argument), ex.args)
+        child_depth = quote_depth + (ex.head === :quote) - (quote_depth > 0 && ex.head === :($))
+        foreach(argument -> add_inner_signature_reads!(reads, argument, child_depth), ex.args)
         return reads
     end
 
