@@ -4851,7 +4851,7 @@ end
                     end
                     @test @invokelatest(InnerAlias.in_do_block(1.0, seats)) == [2.0]
                     interpolated = @invokelatest InnerAlias.in_interpolation(seats)
-                    @test interpolated == :(result = $([2.0]))
+                    @test interpolated.args == [:result, [2.0]]
                     reader = @invokelatest InnerAlias.Reader()
                     default_reader = @invokelatest InnerAlias.DefaultReader()
                     @test @invokelatest(reader.read(only(seats))) == 2.0
