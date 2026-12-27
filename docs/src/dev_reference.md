@@ -162,6 +162,7 @@ Modules = [Revise]
 Filter = item -> item isa Function && nameof(item) in (
     :method_reads, :wrapped_definition, :type_header, :add_bound_names!,
     :type_reads, :type_name, :add_constructor_argument_reads!, :add_constructor_reads!, :add_member_reads!,
+    :add_inner_signature_reads!, :add_anonymous_reads!,
     :add_call_paths!, :assigns_function, :without_functions, :may_call, :in_base, :is_revisable, :runs_changed_code, :calls_changed,
     :methods_at, :global_assignments, :add_file_assignments!, :runs_include, :load_dependent_sources!,
     :extract_dependent_sigs!, :reeval_dependent_assignments!,
