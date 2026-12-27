@@ -4801,6 +4801,8 @@ end
     end
 
     if Revise.__bpart__[] && do_test("constants in unparsed files follow a moved import")
+        path = [:unused, :Base, :identity]
+        @test Revise.origin_value(Base.get_world_counter(), @__MODULE__, @view(path[2:end])) === Base.identity
         @testset "constants in unparsed files follow a moved import ($name)" for (name, before, after, initializer) in (
                 ("listed name", "using .Old: size_type", "using .New: size_type", "size_type()"),
                 ("listed name in place of an exported one", "using .Old", "using .Old\nusing .New: size_type", "size_type()"),
