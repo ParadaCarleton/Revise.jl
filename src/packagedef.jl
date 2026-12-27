@@ -2585,8 +2585,8 @@ end
 
     """
     Return whether the edited lines can change a global that other lines read.
-    An added import cannot if its name is new or already has the value at the import's origin.
-    A removed import cannot unless another module exports the name with another value.
+    Treat an added import as unchanged when its name already has the value at the import's origin.
+    Treat a removed import as unchanged when its name is unbound or the fallback export has the same value.
     """
     function rebinds_globals(edits::AbstractVector{<:NamedTuple})::Bool
         world = Base.get_world_counter()
@@ -2595,10 +2595,12 @@ end
             origins === nothing && return true
             return any(origins) do (name, origin)
                 current = global_path_value(world, mod, [name])
+                if added
+                    return current isa UnboundGlobal || origin_value(world, mod, origin) !== current
+                end
                 current isa UnboundGlobal && return false
-                added && return origin_value(world, mod, origin) !== current
                 exporter = implicit_export_source(mod, name)
-                return exporter !== nothing && global_path_value(world, exporter, [name]) !== current
+                return exporter === nothing || global_path_value(world, exporter, [name]) !== current
             end
         end
     end

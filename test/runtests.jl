@@ -4806,7 +4806,9 @@ end
                 ("listed name in place of an exported one", "using .Old", "using .Old\nusing .New: size_type", "size_type()"),
                 ("renamed", "using .Old: size_type", "using .New: other_type as size_type", "size_type()"),
                 ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New", "size_type()"),
-                ("type name", "using .Old: Width", "using .New: Width", "Width"))
+                ("type name", "using .Old: Width", "using .New: Width", "Width"),
+                ("new name", "", "using .New: Width", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
+                ("removed name", "using .Old: Width", "", "isdefined(@__MODULE__, :Width) ? Width : Int16"))
             testdir = newtestdir()
             package = "MovedImport" * string(hash(name); base=62)
             try
