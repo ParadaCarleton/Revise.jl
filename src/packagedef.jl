@@ -842,11 +842,7 @@ end
             isempty(removed) && continue
             # Preserve bindings from unchanged statements.
             kept, reestablished = Set{Symbol}(), Set{Symbol}()
-            for rex in keys(exs_infos_new)
-                names = haskey(exs_infos_old, rex) ? kept : reestablished
-                add_imported_names!(names, rex.ex)
-                retract_assigns && add_assigned_names!(names, rex.ex)
-            end
+            add_bindings_from_edit!(kept, reestablished, exs_infos_old, exs_infos_new, retract_assigns)
             # Other files may bind the same names, e.g. each with its own `using Pkg: foo`.
             # Skip the scan when this file rebinds them all, e.g. `const N = 1` -> `const N = 2`.
             all(n -> n in kept || n in reestablished, removed) ||
@@ -869,12 +865,24 @@ end
         return nothing
     end
 
+    """Collect bindings from unchanged and added lines in separate sets."""
+    function add_bindings_from_edit!(kept::AbstractSet{Symbol}, reestablished::AbstractSet{Symbol},
+            old_lines::ExprsInfos, new_lines::ExprsInfos, retract_assigns::Bool)
+        unchanged = old_lines === new_lines
+        for rex in keys(new_lines)
+            names = unchanged || haskey(old_lines, rex) ? kept : reestablished
+            add_imported_names!(names, rex.ex)
+            retract_assigns && add_assigned_names!(names, rex.ex)
+        end
+        return nothing
+    end
+
     # Add the names that `pkgdata`'s other inclusions bind in `mod`, stopping once all of
     # `removed` is kept. Files with a pending retraction in `batch` still store their old
     # expressions; diff those against the new.
     function add_names_bound_elsewhere!(
-            kept::Set{Symbol}, reestablished::Set{Symbol}, removed::Set{Symbol}, pkgdata::PkgData,
-            idx::Int, mod::Module, batch::Vector{Retraction}, retract_assigns::Bool,
+            kept::AbstractSet{Symbol}, reestablished::AbstractSet{Symbol}, removed::AbstractSet{Symbol}, pkgdata::PkgData,
+            idx::Int, mod::Module, batch::AbstractVector{Retraction}, retract_assigns::Bool,
         )
         current = Dict{Tuple{String,Int},ModuleExprsInfos}()
         for r in batch
@@ -890,19 +898,14 @@ end
             end
             exs_infos_old = get(fileinfo(pkgdata, j).mod_exs_infos, mod, empty_exs_infos)
             exs_infos_new = get(mod_exs_infos_new, mod, empty_exs_infos)
-            unchanged = exs_infos_new === exs_infos_old
-            for rex in keys(exs_infos_new)
-                names = (unchanged || haskey(exs_infos_old, rex)) ? kept : reestablished
-                add_imported_names!(names, rex.ex)
-                retract_assigns && add_assigned_names!(names, rex.ex)
-            end
+            add_bindings_from_edit!(kept, reestablished, exs_infos_old, exs_infos_new, retract_assigns)
             all(in(kept), removed) && break
         end
         return nothing
     end
 
     # Collect names explicitly bound by `import` and `using` statements.
-    function add_imported_names!(names::Set{Symbol}, @nospecialize(ex))
+    function add_imported_names!(names::AbstractSet{Symbol}, @nospecialize(ex::Any))
         isa(ex, Expr) || return names
         if ex.head === :block || ex.head === :toplevel
             for a in ex.args
@@ -2576,19 +2579,16 @@ end
         return global_path_value(world, root, @view(origin[dots+1:end]))
     end
 
-    """Return whether an unchanged line of the package still imports or assigns `name` in `mod` after the edit of `file`."""
-    function stays_bound(name::Symbol, mod::Module, file::Retraction, edited_files::AbstractVector{Retraction})::Bool
+    """Return whether unchanged lines of the package still bind all `removed` names in `mod`."""
+    function imports_stay_bound(removed::AbstractSet{Symbol}, mod::Module, file::Retraction, edited_files::AbstractVector{Retraction})::Bool
         kept, reestablished = Set{Symbol}(), Set{Symbol}()
         retract_assigns = revise_mode(mod, default_revise_mode(file.pkgdata)) in (:eval, :evalassign)
         old_lines = get(file.mod_exs_infos_old, mod, empty_exs_infos)
-        for rex in keys(get(file.mod_exs_infos_new, mod, empty_exs_infos))
-            haskey(old_lines, rex) || continue
-            add_imported_names!(kept, rex.ex)
-            retract_assigns && add_assigned_names!(kept, rex.ex)
-        end
-        name in kept && return true
-        add_names_bound_elsewhere!(kept, reestablished, Set([name]), file.pkgdata, file.idx, mod, edited_files, retract_assigns)
-        return name in kept
+        new_lines = get(file.mod_exs_infos_new, mod, empty_exs_infos)
+        add_bindings_from_edit!(kept, reestablished, old_lines, new_lines, retract_assigns)
+        issubset(removed, kept) && return true
+        add_names_bound_elsewhere!(kept, reestablished, removed, file.pkgdata, file.idx, mod, edited_files, retract_assigns)
+        return issubset(removed, kept)
     end
 
     """
@@ -2598,26 +2598,36 @@ end
     """
     function rebinds_globals(edits::AbstractVector{<:NamedTuple})::Bool
         world = Base.get_world_counter()
-        edited_files = unique(edit.file for edit in edits)
         added_names = Set{Tuple{Module,Symbol}}()
         for (; mod, rex, added) in edits
-            added && union!(added_names, ((mod, name) for name in add_imported_names!(Set{Symbol}(), rex.ex)))
-        end
-        return any(edits) do (; mod, rex, added, file)
             statement = unwrap(rex.ex)
             isexpr(statement, :import) ||
                 (isexpr(statement, :using) && all(arg -> isexpr(arg, :(:)), statement.args)) || return true
-            return any_import_binding(statement) do name, prefix, path
+            added || continue
+            changes_binding = any_import_binding(statement) do name, prefix, path
                 current = global_path_value(world, mod, [name])
-                if added
-                    origin = Symbol[prefix...; path...]
-                    return current isa UnboundGlobal || origin_value(world, mod, origin) !== current
-                end
+                origin = Symbol[prefix...; path...]
+                push!(added_names, (mod, name))
+                return current isa UnboundGlobal || origin_value(world, mod, origin) !== current
+            end
+            changes_binding && return true
+        end
+        candidates = Dict{Tuple{Retraction,Module},Set{Symbol}}()
+        for (; mod, rex, added, file) in edits
+            added && continue
+            any_import_binding(unwrap(rex.ex)) do name, _prefix, _path
+                current = global_path_value(world, mod, [name])
                 (current isa UnboundGlobal || (mod, name) in added_names) && return false
                 exporter = implicit_export_source(mod, name)
                 exporter !== nothing && global_path_value(world, exporter, [name]) === current && return false
-                return !stays_bound(name, mod, file, edited_files)
+                push!(get!(Set{Symbol}, candidates, (file, mod)), name)
+                return false
             end
+        end
+        isempty(candidates) && return false
+        edited_files = unique(edit.file for edit in edits)
+        return any(candidates) do ((file, mod), removed)
+            !imports_stay_bound(removed, mod, file, edited_files)
         end
     end
 
