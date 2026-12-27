@@ -2579,13 +2579,15 @@ end
     """Return whether an unchanged line of the package still imports or assigns `name` in `mod` after the edit of `file`."""
     function stays_bound(name::Symbol, mod::Module, file::Retraction, edited_files::AbstractVector{Retraction})::Bool
         kept, reestablished = Set{Symbol}(), Set{Symbol}()
+        retract_assigns = revise_mode(mod, default_revise_mode(file.pkgdata)) in (:eval, :evalassign)
         old_lines = get(file.mod_exs_infos_old, mod, empty_exs_infos)
         for rex in keys(get(file.mod_exs_infos_new, mod, empty_exs_infos))
             haskey(old_lines, rex) || continue
-            add_assigned_names!(add_imported_names!(kept, rex.ex), rex.ex)
+            add_imported_names!(kept, rex.ex)
+            retract_assigns && add_assigned_names!(kept, rex.ex)
         end
         name in kept && return true
-        add_names_bound_elsewhere!(kept, reestablished, Set([name]), file.pkgdata, file.idx, mod, edited_files, true)
+        add_names_bound_elsewhere!(kept, reestablished, Set([name]), file.pkgdata, file.idx, mod, edited_files, retract_assigns)
         return name in kept
     end
 

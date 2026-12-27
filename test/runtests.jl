@@ -1284,6 +1284,17 @@ end
 
     do_test("Retract import shared across files") && isdefined(Base, :delete_binding) &&
             @testset "Retract import shared across files" begin
+        if Revise.__bpart__[]
+            sigs_module = Module(:SigsImportRetention)
+            Core.eval(sigs_module, :(__revise_mode__ = :sigs))
+            Core.eval(sigs_module, :(Width = Int8))
+            assignment = Revise.RelocatableExpr(:(Width = Int8))
+            old_import = Revise.RelocatableExpr(:(using .Provider: Width))
+            old_lines = Revise.ModuleExprsInfos(sigs_module => Revise.ExprsInfos(assignment => nothing, old_import => nothing))
+            new_lines = Revise.ModuleExprsInfos(sigs_module => Revise.ExprsInfos(assignment => nothing))
+            pkgdata = Revise.PkgData(Base.PkgId(sigs_module), nothing)
+            @test Revise.rebinds_globals(Revise.edited_lines([(pkgdata, "src/imports.jl", 1, new_lines, old_lines, true)]))
+        end
         # An import dropped from one file stays bound while another file still has it.
         testdir = newtestdir()
         dn = joinpath(testdir, "SharedImport", "src")
