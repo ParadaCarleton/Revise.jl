@@ -4807,6 +4807,7 @@ end
                 ("renamed", "using .Old: size_type", "using .New: other_type as size_type", "size_type()"),
                 ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New", "size_type()"),
                 ("type name", "using .Old: Width", "using .New: Width", "Width"),
+                ("direct signature", "using .Old: Width", "using .New: Width", nothing),
                 ("package name shadowed locally", "using .Old", "using .Old\nusing Dates: Day as Width", "Width === Int8 ? Int8 : Int16"),
                 ("duplicate destination", "using .Old", "using .Old\nimport .New.Width, .Old.Width", "Width"),
                 ("new name", "", "using .New: Width", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
@@ -4836,15 +4837,18 @@ end
                     end
                     """)
                 write(joinpath(dn, "imports.jl"), before * "\n")
-                write(joinpath(dn, "readers.jl"), "const Size = $initializer\nreads(::Size) = :reads\n")
+                reader = initializer === nothing ? "reads(::Width) = :reads\n" : "const Size = $initializer\nreads(::Size) = :reads\n"
+                write(joinpath(dn, "readers.jl"), reader)
                 sleep(mtimedelay)
                 mod = @eval (using $(Symbol(package)); $(Symbol(package)))
                 sleep(mtimedelay)
-                @test mod.Size === Int8
+                @test @invokelatest(mod.reads(Int8(1))) === :reads
                 write(joinpath(dn, "imports.jl"), after * "\n")
                 @yry()
                 @test isempty(Revise.queue_errors)
-                @test @invokelatest(getglobal(mod, :Size)) === Int16
+                if initializer !== nothing
+                    @test @invokelatest(getglobal(mod, :Size)) === Int16
+                end
                 @test @invokelatest(mod.reads(Int16(1))) === :reads
                 @test only(@invokelatest(methods(mod.reads))).sig.parameters[2] === Int16
             finally

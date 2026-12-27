@@ -2109,6 +2109,7 @@ Base.@kwdef mutable struct RevisionPass
     const predictions::TypePredictions
     const throw::Bool
     const unreadable::UnreadableLines = UnreadableLines()
+    const imports_changed::Bool = false
     const reincluded::IdSet{PkgData} = IdSet{PkgData}()
     const replayed::IdSet{ReplayedExpression} = IdSet{ReplayedExpression}()
     round::Int = 0
@@ -2661,11 +2662,14 @@ end
 
     """
     Read the old signatures that the edited globals fix, before those globals change.
-    Return the lines that Revise could not read.
+    Return unreadable lines and whether an import edit can change a binding.
     """
-    function read_old_signatures!(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::UnreadableLines
+    function read_old_signatures!(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
         edits = edited_lines(parsed)
-        return rebinds_globals(edits) ? extract_dependent_sigs!(load_dependent_sources!(parsed), edits) : UnreadableLines()
+        rebinds_globals(edits) || return (; unreadable=UnreadableLines(), imports_changed=false)
+        imports_changed = any(edit -> isexpr(unwrap(edit.rex.ex), (:import, :using)), edits)
+        unreadable = extract_dependent_sigs!(load_dependent_sources!(parsed), edits)
+        return (; unreadable, imports_changed)
     end
 
     """
@@ -2684,8 +2688,8 @@ end
         pass !== nothing && pass.interrupt && return revision_errors
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         Base.get_world_counter() == world && return revision_errors
-        # Only a redefined type or an evaluated assignment changes a global that a type or a method signature reads.
-        rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
+        rebound = !isempty(handled_types) || (pass !== nothing && pass.imports_changed) ||
+            any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
         function report!(pkgdata::PkgData, file::AbstractString, err::Exception, @nospecialize(bt::Any))
@@ -2748,7 +2752,8 @@ end
         return revision_errors
     end
 else
-    read_old_signatures!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = UnreadableLines()
+    read_old_signatures!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) =
+        (; unreadable=UnreadableLines(), imports_changed=false)
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
             ::UInt, ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
@@ -3480,7 +3485,8 @@ function _revise(; throw::Bool=false)
             end
         end
 
-        unreadable = __bpart__[] && !isempty(parsed) ? read_old_signatures!(parsed) : UnreadableLines()
+        (; unreadable, imports_changed) = __bpart__[] && !isempty(parsed) ? read_old_signatures!(parsed) :
+            (; unreadable=UnreadableLines(), imports_changed=false)
 
         # Apply the deletions
         retractions = Retraction[]
@@ -3540,7 +3546,7 @@ function _revise(; throw::Bool=false)
         end
 
         # Do the evaluation
-        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, unreadable)
+        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, unreadable, imports_changed)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
