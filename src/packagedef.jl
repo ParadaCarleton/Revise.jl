@@ -2222,7 +2222,7 @@ end
 
     """
     Return the global paths that fix the type defined in `ex`.
-    These are the paths in its header, its field types and the signatures of its inner constructors.
+    Include paths in its header, field types, inner constructor signatures, and callbacks defined by those constructors.
     Return `nothing` when `ex` defines no type or a macro call recorded no such type.
     """
     function type_reads(ex::Expr, mod::Module, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
@@ -2294,13 +2294,14 @@ end
         return nothing
     end
 
-    """Add the global paths in the field types and constructor signatures of a struct's body."""
+    """Add the global paths in field types, constructor signatures, and constructor callback signatures."""
     function add_member_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(member::Any))
         isa(member, Expr) || return reads
         if member.head === :(::)
             add_global_reads!(reads, member.args[end])
         elseif member.head in (:function, :(=)) && is_method_signature(member.args[1])
             add_constructor_reads!(reads, member.args[1])
+            foreach(argument -> add_inner_signature_reads!(reads, argument), member.args)
         elseif member.head === :(=)   # a field with a default value
             add_member_reads!(reads, member.args[1])
         elseif member.head in (:block, :const, :macrocall)

@@ -4829,6 +4829,14 @@ end
                         return map(read, seats)
                     end
                     in_nested(seats) = map(_ -> map(seat::Alias -> seat.score, seats)[1], seats)
+                    struct Reader
+                        read::Function
+                        Reader() = new((seat::Alias) -> seat.score)
+                    end
+                    struct DefaultReader
+                        read::Function
+                        DefaultReader(read = (seat::Alias) -> seat.score) = new(read)
+                    end
                     make(score) = [Seat(score)]
                     end
                     """
@@ -4840,6 +4848,10 @@ end
                         @test @invokelatest(method(seats)) == [2.0]
                     end
                     @test @invokelatest(InnerAlias.in_do_block(1.0, seats)) == [2.0]
+                    reader = @invokelatest InnerAlias.Reader()
+                    default_reader = @invokelatest InnerAlias.DefaultReader()
+                    @test @invokelatest(reader.read(only(seats))) == 2.0
+                    @test @invokelatest(default_reader.read(only(seats))) == 2.0
                 end
                 write(fn, src)
                 sleep(mtimedelay)
