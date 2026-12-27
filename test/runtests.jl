@@ -4819,6 +4819,11 @@ end
                     in_tuple(seats) = map((seat::Alias, _::Int) -> seat.score, seats, eachindex(seats))
                     in_function(seats) = map(function (seat::Alias); seat.score; end, seats)
                     in_bound(seats) = map(function (seat::S,) where {S<:Alias}; seat.score; end, seats)
+                    scoped_anon() = map(function (item::Alias,) where {Alias<:Integer}; item; end, [1])
+                    function scoped_named()
+                        Alias(item::Integer) = item
+                        return Alias(1)
+                    end
                     function in_named(seats)
                         read(seat::Alias) = seat.score
                         return map(read, seats)
@@ -4841,10 +4846,13 @@ end
                 @eval using InnerAlias
                 sleep(mtimedelay)
                 check_scores()
+                original_scoped = (; anon=only(methods(InnerAlias.scoped_anon)), named=only(methods(InnerAlias.scoped_named)))
                 write(fn, replace(src, "score::T; end" => "score::T; rank::Int; end", "[Seat(score)]" => "[Seat(score, 1)]"))
                 @yry()
                 @test isempty(Revise.queue_errors)
                 check_scores()
+                @test only(methods(InnerAlias.scoped_anon)) === original_scoped.anon
+                @test only(methods(InnerAlias.scoped_named)) === original_scoped.named
             finally
                 rm_precompile("InnerAlias")
                 pop!(LOAD_PATH)

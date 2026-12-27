@@ -2179,14 +2179,23 @@ end
 
     """Add the type reads of an anonymous function's arguments and `where` bounds."""
     function add_anonymous_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(signature::Any))
-        if isexpr(signature, :where)
-            foreach(bound -> add_global_reads!(reads, bound), @view signature.args[2:end])
-            add_anonymous_reads!(reads, signature.args[1])
-        elseif isexpr(signature, (:tuple, :block))
-            foreach(argument -> add_constructor_argument_reads!(reads, argument), signature.args)
-        else
-            add_constructor_argument_reads!(reads, signature)
+        has_bounds = isexpr(signature, :where)
+        scoped_reads = has_bounds ? Set{Vector{Symbol}}() : reads
+        locals = has_bounds ? Set{Symbol}() : nothing
+        while isexpr(signature, :where)
+            for bound in @view signature.args[2:end]
+                name = type_name(bound)
+                name isa Symbol && push!(locals, name)
+                add_global_reads!(scoped_reads, bound)
+            end
+            signature = signature.args[1]
         end
+        if isexpr(signature, (:tuple, :block))
+            foreach(argument -> add_constructor_argument_reads!(scoped_reads, argument), signature.args)
+        else
+            add_constructor_argument_reads!(scoped_reads, signature)
+        end
+        locals === nothing || union!(reads, (path for path in scoped_reads if first(path) ∉ locals))
         return reads
     end
 
@@ -2276,7 +2285,8 @@ end
             end
             signature = signature.args[1]::Expr
         end
-        add_global_reads!(scoped_reads, signature.args[1])
+        callee = signature.args[1]
+        callee isa Expr && add_global_reads!(scoped_reads, callee)
         for argument in @view signature.args[2:end]
             add_constructor_argument_reads!(scoped_reads, argument)
         end
