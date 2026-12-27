@@ -2537,6 +2537,72 @@ end
         end
     end
 
+    """Return each line that only the old or only the new version of its file holds, with its module and version."""
+    function edited_lines(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
+        edits = @NamedTuple{mod::Module, rex::RelocatableExpr, added::Bool}[]
+        for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+            mod_exs_infos_new isa ModuleExprsInfos || continue
+            for (lines, others, added) in ((mod_exs_infos_old, mod_exs_infos_new, false), (mod_exs_infos_new, mod_exs_infos_old, true))
+                for (mod, exs_infos) in lines, rex in keys(exs_infos)
+                    haskey(get(others, mod, empty_exs_infos), rex) || push!(edits, (; mod, rex, added))
+                end
+            end
+        end
+        return edits
+    end
+
+    """
+    Return the path that each name in the `using` or `import` statement `ex` comes from.
+    `using .A: f as g` gives `:g => [:., :A, :f]`.
+    Return `nothing` for any other expression, and for `using A`, whose names the statement does not list.
+    """
+    function import_origins(ex::Expr)
+        statement = unwrap(ex)
+        isexpr(statement, (:using, :import)) || return nothing
+        origins = Dict{Symbol,Vector{Symbol}}()
+        for argument in statement.args
+            listed = isexpr(argument, :(:))
+            listed || statement.head === :import || return nothing
+            prefix = listed ? argument.args[1].args : Symbol[]
+            for member in (listed ? @view(argument.args[2:end]) : (argument,))
+                path = isexpr(member, :as) ? member.args[1] : member
+                name = isexpr(member, :as) ? member.args[2] : last(path.args)
+                origins[name] = Symbol[prefix; path.args]
+            end
+        end
+        return origins
+    end
+
+    """Return the value that an import from `origin` into `mod` gives, or `UnboundGlobal()` if `mod` does not see it."""
+    function origin_value(world::UInt, mod::Module, origin::Vector{Symbol})
+        dots = something(findfirst(!=(:.), origin), length(origin) + 1) - 1
+        root = mod
+        for _ in 2:dots
+            root = parentmodule(root)
+        end
+        return global_path_value(world, root, origin[dots+1:end])
+    end
+
+    """
+    Return whether the edited lines can change a global that other lines read.
+    An added import cannot if its name is new or already has the value at the import's origin.
+    A removed import cannot unless another module exports the name with another value.
+    """
+    function rebinds_globals(edits::AbstractVector{<:NamedTuple})::Bool
+        world = Base.get_world_counter()
+        return any(edits) do (; mod, rex, added)
+            origins = import_origins(rex.ex)
+            origins === nothing && return true
+            return any(origins) do (name, origin)
+                current = global_path_value(world, mod, [name])
+                current isa UnboundGlobal && return false
+                added && return origin_value(world, mod, origin) !== current
+                exporter = implicit_export_source(mod, name)
+                return exporter !== nothing && global_path_value(world, exporter, [name]) !== current
+            end
+        end
+    end
+
     """
     Load the lines of the edited packages and of the packages that use them. Return these packages in load order.
     A package that nobody has edited can hold its source in its precompile cache alone.
@@ -2561,27 +2627,15 @@ end
     Extract the signature of each type and method that reads a global which the revision can change.
     These globals are the ones that an edited line binds, the constants that a function from outside
     `Base` computes, and the globals that read one of them.
-    `packages` holds the edited packages and the packages that use them.
+    `packages` holds the edited packages and the packages that use them. `edits` holds the edited lines.
     Extraction reads the current value of a global. So the old signatures, which the revision
     deletes, are lost once the global changes.
     Return the lines that Revise could not read. They matter only if the revision then changes one of their globals.
     """
-    function extract_dependent_sigs!(packages::AbstractVector{PkgData},
-            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::UnreadableLines
+    function extract_dependent_sigs!(packages::AbstractVector{PkgData}, edits::AbstractVector{<:NamedTuple})::UnreadableLines
         unreadable = UnreadableLines()
         rebound = Set{Symbol}()
-        edited = false
-        for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
-            mod_exs_infos_new isa ModuleExprsInfos || continue
-            for (lines, others) in ((mod_exs_infos_old, mod_exs_infos_new), (mod_exs_infos_new, mod_exs_infos_old))
-                for (mod, exs_infos) in lines, rex in keys(exs_infos)
-                    haskey(get(others, mod, empty_exs_infos), rex) && continue
-                    edited = true
-                    add_bound_names!(rebound, rex.ex)
-                end
-            end
-        end
-        edited || return unreadable
+        foreach(edit -> add_bound_names!(rebound, edit.rex.ex), edits)
         world = Base.get_world_counter()
         for (; mod, exs_infos, rex, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
             # An edited function can change each constant that it computes, also through other functions.
@@ -2605,6 +2659,15 @@ end
             end
         end
         return unreadable
+    end
+
+    """
+    Read the old signatures that the edited globals fix, before those globals change.
+    Return the lines that Revise could not read.
+    """
+    function read_old_signatures!(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::UnreadableLines
+        edits = edited_lines(parsed)
+        return rebinds_globals(edits) ? extract_dependent_sigs!(load_dependent_sources!(parsed), edits) : UnreadableLines()
     end
 
     """
@@ -2687,8 +2750,7 @@ end
         return revision_errors
     end
 else
-    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = UnreadableLines()
-    load_dependent_sources!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = PkgData[]
+    read_old_signatures!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = UnreadableLines()
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
             ::UInt, ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
@@ -3420,9 +3482,7 @@ function _revise(; throw::Bool=false)
             end
         end
 
-        # Read the old signatures that the edited globals fix, before those globals change.
-        unreadable = __bpart__[] && !isempty(parsed) ?
-            extract_dependent_sigs!(load_dependent_sources!(parsed), parsed) : UnreadableLines()
+        unreadable = __bpart__[] && !isempty(parsed) ? read_old_signatures!(parsed) : UnreadableLines()
 
         # Apply the deletions
         retractions = Retraction[]

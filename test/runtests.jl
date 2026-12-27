@@ -4800,6 +4800,51 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("constants in unparsed files follow a moved import")
+        @testset "constants in unparsed files follow a moved import ($name)" for (name, before, after) in (
+                ("listed name", "using .Old: size_type", "using .New: size_type"),
+                ("listed name in place of an exported one", "using .Old", "using .Old\nusing .New: size_type"),
+                ("renamed", "using .Old: size_type", "using .New: other_type as size_type"),
+                ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New"))
+            testdir = newtestdir()
+            package = "MovedImport" * string(hash(name); base=62)
+            try
+                dn = joinpath(testdir, package, "src")
+                mkpath(dn)
+                write(joinpath(dn, "$package.jl"), """
+                    module $package
+                    module Old
+                    export size_type
+                    size_type() = Int8
+                    end
+                    module New
+                    export size_type
+                    size_type() = Int16
+                    other_type() = Int16
+                    end
+                    include("imports.jl")
+                    include("readers.jl")
+                    end
+                    """)
+                write(joinpath(dn, "imports.jl"), before * "\n")
+                write(joinpath(dn, "readers.jl"), "const Size = size_type()\nreads(::Size) = :reads\n")
+                sleep(mtimedelay)
+                mod = @eval (using $(Symbol(package)); $(Symbol(package)))
+                sleep(mtimedelay)
+                @test mod.Size === Int8
+                write(joinpath(dn, "imports.jl"), after * "\n")
+                @yry()
+                @test isempty(Revise.queue_errors)
+                @test @invokelatest(getglobal(mod, :Size)) === Int16
+                @test @invokelatest(mod.reads(Int16(1))) === :reads
+                @test only(@invokelatest(methods(mod.reads))).sig.parameters[2] === Int16
+            finally
+                rm_precompile(package)
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("inner functions that name a redefined struct through an alias")
         @testset "inner functions that name a redefined struct through an alias" begin
             testdir = newtestdir()
