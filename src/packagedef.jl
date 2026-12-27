@@ -904,34 +904,38 @@ end
     # Collect names explicitly bound by `import` and `using` statements.
     function add_imported_names!(names::Set{Symbol}, @nospecialize(ex))
         isa(ex, Expr) || return names
-        if ex.head === :import || ex.head === :using
-            for a in ex.args
-                if isexpr(a, :(:))
-                    aargs = (a::Expr).args
-                    for i in 2:length(aargs)
-                        add_import_binding!(names, aargs[i])
-                    end
-                elseif ex.head === :import
-                    add_import_binding!(names, a)
-                end
-            end
-        elseif ex.head === :block || ex.head === :toplevel
+        if ex.head === :block || ex.head === :toplevel
             for a in ex.args
                 add_imported_names!(names, a)
+            end
+        else
+            any_import_binding(ex) do name, _prefix, _path
+                push!(names, name)
+                return false
             end
         end
         return names
     end
 
-    function add_import_binding!(names::Set{Symbol}, @nospecialize(a))
-        if isexpr(a, :as)
-            b = (a::Expr).args[2]
-            b isa Symbol && push!(names, b)
-        elseif isexpr(a, :.)
-            b = last((a::Expr).args)
-            b isa Symbol && push!(names, b)
+    """
+    Call `check` for each explicit import, in source order, and stop at the first true result.
+    Supply the destination name, the path before the colon, and the member path.
+    """
+    function any_import_binding(check::F, statement::Expr)::Bool where {F}
+        isexpr(statement, (:using, :import)) || return false
+        for argument in statement.args
+            listed = isexpr(argument, :(:))
+            listed || statement.head === :import || continue
+            prefix = listed ? argument.args[1].args : ()
+            for member in (listed ? @view(argument.args[2:end]) : (argument,))
+                renamed = isexpr(member, :as)
+                path = renamed ? member.args[1] : member
+                isexpr(path, :.) && !isempty(path.args) || continue
+                name = renamed ? member.args[2] : last(path.args)
+                name isa Symbol && check(name, prefix, path.args) && return true
+            end
         end
-        return names
+        return false
     end
 
     # Collect top-level assignment targets without descending into local scopes.
@@ -2552,28 +2556,6 @@ end
     end
 
     """
-    Return the path that each name in the `using` or `import` statement `ex` comes from.
-    `using .A: f as g` gives `:g => [:., :A, :f]`.
-    Return `nothing` for any other expression, and for `using A`, whose names the statement does not list.
-    """
-    function import_origins(ex::Expr)
-        statement = unwrap(ex)
-        isexpr(statement, (:using, :import)) || return nothing
-        origins = Dict{Symbol,Vector{Symbol}}()
-        for argument in statement.args
-            listed = isexpr(argument, :(:))
-            listed || statement.head === :import || return nothing
-            prefix = listed ? argument.args[1].args : Symbol[]
-            for member in (listed ? @view(argument.args[2:end]) : (argument,))
-                path = isexpr(member, :as) ? member.args[1] : member
-                name = isexpr(member, :as) ? member.args[2] : last(path.args)
-                origins[name] = Symbol[prefix; path.args]
-            end
-        end
-        return origins
-    end
-
-    """
     Return the value of an import origin that can be resolved without loading a package.
     Return `UnboundGlobal()` if the origin cannot be resolved.
     """
@@ -2600,11 +2582,13 @@ end
     function rebinds_globals(edits::AbstractVector{<:NamedTuple})::Bool
         world = Base.get_world_counter()
         return any(edits) do (; mod, rex, added)
-            origins = import_origins(rex.ex)
-            origins === nothing && return true
-            return any(origins) do (name, origin)
+            statement = unwrap(rex.ex)
+            isexpr(statement, :import) ||
+                (isexpr(statement, :using) && all(arg -> isexpr(arg, :(:)), statement.args)) || return true
+            return any_import_binding(statement) do name, prefix, path
                 current = global_path_value(world, mod, [name])
                 if added
+                    origin = Symbol[prefix...; path...]
                     return current isa UnboundGlobal || origin_value(world, mod, origin) !== current
                 end
                 current isa UnboundGlobal && return false

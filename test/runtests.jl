@@ -4808,6 +4808,7 @@ end
                 ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New", "size_type()"),
                 ("type name", "using .Old: Width", "using .New: Width", "Width"),
                 ("package name shadowed locally", "using .Old", "using .Old\nusing Dates: Day as Width", "Width === Int8 ? Int8 : Int16"),
+                ("duplicate destination", "using .Old", "using .Old\nimport .New.Width, .Old.Width", "Width"),
                 ("new name", "", "using .New: Width", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
                 ("removed name", "using .Old: Width", "", "isdefined(@__MODULE__, :Width) ? Width : Int16"))
             testdir = newtestdir()
