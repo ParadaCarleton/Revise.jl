@@ -2545,7 +2545,10 @@ end
         end
     end
 
-    """Return each line that only the old or only the new version of its file holds, with its module, version and file."""
+    """
+    Return the added and removed lines of each edited file.
+    Each entry identifies the module, the direction of the edit and the file's old and new source.
+    """
     function edited_lines(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
         edits = @NamedTuple{mod::Module, rex::RelocatableExpr, added::Bool, file::Retraction}[]
         for (pkgdata, name, idx, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
