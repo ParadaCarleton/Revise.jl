@@ -2573,8 +2573,17 @@ end
         return origins
     end
 
-    """Return the value that an import from `origin` into `mod` gives, or `UnboundGlobal()` if `mod` does not see it."""
+    """
+    Return the value of an import origin that can be resolved without loading a package.
+    Return `UnboundGlobal()` if the origin cannot be resolved.
+    """
     function origin_value(world::UInt, mod::Module, origin::Vector{Symbol})
+        if first(origin) !== :.
+            name = first(origin)
+            root = name === :Base ? Base : name === :Core ? Core : Base.moduleroot(mod)
+            nameof(root) === name || return UnboundGlobal()
+            return global_path_value(world, root, origin[2:end])
+        end
         dots = something(findfirst(!=(:.), origin), length(origin) + 1) - 1
         root = mod
         for _ in 2:dots

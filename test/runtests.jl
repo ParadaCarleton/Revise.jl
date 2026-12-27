@@ -4807,6 +4807,7 @@ end
                 ("renamed", "using .Old: size_type", "using .New: other_type as size_type", "size_type()"),
                 ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New", "size_type()"),
                 ("type name", "using .Old: Width", "using .New: Width", "Width"),
+                ("package name shadowed locally", "using .Old", "using .Old\nusing Dates: Day as Width", "Width === Int8 ? Int8 : Int16"),
                 ("new name", "", "using .New: Width", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
                 ("removed name", "using .Old: Width", "", "isdefined(@__MODULE__, :Width) ? Width : Int16"))
             testdir = newtestdir()
@@ -4817,9 +4818,10 @@ end
                 write(joinpath(dn, "$package.jl"), """
                     module $package
                     module Old
-                    export size_type
+                    export size_type, Width
                     size_type() = Int8
                     const Width = Int8
+                    const Day = Width
                     end
                     module New
                     export size_type
@@ -4827,6 +4829,7 @@ end
                     other_type() = Int16
                     const Width = Int16
                     end
+                    const Dates = Old
                     include("imports.jl")
                     include("readers.jl")
                     end
