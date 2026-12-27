@@ -2631,11 +2631,21 @@ end
     function extract_dependent_sigs!(packages::AbstractVector{PkgData}, edits::AbstractVector{<:NamedTuple})::UnreadableLines
         unreadable = UnreadableLines()
         rebound = Set{Symbol}()
+        world = Base.get_world_counter()
         for edit in edits
             add_bound_names!(rebound, edit.rex.ex)
-            add_imported_names!(rebound, unwrap(edit.rex.ex))
+            statement = unwrap(edit.rex.ex)
+            add_imported_names!(rebound, statement)
+            edit.added && isexpr(statement, :using) || continue
+            for argument in statement.args
+                isexpr(argument, :.) || continue
+                source = origin_value(world, edit.mod, Symbol[argument.args...])
+                source isa Module || continue
+                for name in names(source)
+                    Base.isexported(source, name) && push!(rebound, name)
+                end
+            end
         end
-        world = Base.get_world_counter()
         for (; mod, exs_infos, rex, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
             # An edited function can change each constant that it computes, also through other functions.
             function can_change(path::AbstractVector{Symbol})

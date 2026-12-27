@@ -4813,6 +4813,7 @@ end
                 ("package name shadowed locally", "using .Old", "using .Old\nusing Dates: Day as Width", "Width === Int8 ? Int8 : Int16"),
                 ("duplicate destination", "using .Old", "using .Old\nimport .New.Width, .Old.Width", "Width"),
                 ("same binding", "using .Old", "using .Old\nusing .Old: Width", "Width"),
+                ("new wildcard import", "", "using .New", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
                 ("new name", "", "using .New: Width", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
                 ("removed name", "using .Old: Width", "", "isdefined(@__MODULE__, :Width) ? Width : Int16"))
             testdir = newtestdir()
@@ -4829,7 +4830,7 @@ end
                     const Day = Width
                     end
                     module New
-                    export size_type
+                    export size_type, Width
                     size_type() = Int16
                     other_type() = Int16
                     const Width = Int16
