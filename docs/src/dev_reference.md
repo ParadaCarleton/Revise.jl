@@ -165,7 +165,7 @@ Filter = item -> item isa Function && nameof(item) in (
     :add_inner_signature_reads!, :add_anonymous_reads!,
     :add_call_paths!, :assigns_function, :without_functions, :may_call, :in_base, :is_revisable, :runs_changed_code, :calls_changed,
     :methods_at, :global_assignments, :add_file_assignments!, :runs_include, :load_dependent_sources!,
-    :extract_dependent_sigs!, :edited_lines, :any_import_binding, :origin_value, :rebinds_globals, :read_old_signatures!, :reeval_dependent_assignments!,
+    :extract_dependent_sigs!, :edited_lines, :any_import_binding, :origin_value, :stays_bound, :rebinds_globals, :read_old_signatures!, :reeval_dependent_assignments!,
 )
 ```
 

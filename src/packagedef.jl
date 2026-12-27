@@ -2542,14 +2542,15 @@ end
         end
     end
 
-    """Return each line that only the old or only the new version of its file holds, with its module and version."""
+    """Return each line that only the old or only the new version of its file holds, with its module, version and file."""
     function edited_lines(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
-        edits = @NamedTuple{mod::Module, rex::RelocatableExpr, added::Bool}[]
-        for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+        edits = @NamedTuple{mod::Module, rex::RelocatableExpr, added::Bool, file::Retraction}[]
+        for (pkgdata, name, idx, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
             mod_exs_infos_new isa ModuleExprsInfos || continue
+            file = Retraction(pkgdata, name, idx, mod_exs_infos_old, mod_exs_infos_new)
             for (lines, others, added) in ((mod_exs_infos_old, mod_exs_infos_new, false), (mod_exs_infos_new, mod_exs_infos_old, true))
                 for (mod, exs_infos) in lines, rex in keys(exs_infos)
-                    haskey(get(others, mod, empty_exs_infos), rex) || push!(edits, (; mod, rex, added))
+                    haskey(get(others, mod, empty_exs_infos), rex) || push!(edits, (; mod, rex, added, file))
                 end
             end
         end
@@ -2575,14 +2576,32 @@ end
         return global_path_value(world, root, @view(origin[dots+1:end]))
     end
 
+    """Return whether an unchanged line of the package still imports or assigns `name` in `mod` after the edit of `file`."""
+    function stays_bound(name::Symbol, mod::Module, file::Retraction, edited_files::AbstractVector{Retraction})::Bool
+        kept, reestablished = Set{Symbol}(), Set{Symbol}()
+        old_lines = get(file.mod_exs_infos_old, mod, empty_exs_infos)
+        for rex in keys(get(file.mod_exs_infos_new, mod, empty_exs_infos))
+            haskey(old_lines, rex) || continue
+            add_assigned_names!(add_imported_names!(kept, rex.ex), rex.ex)
+        end
+        name in kept && return true
+        add_names_bound_elsewhere!(kept, reestablished, Set([name]), file.pkgdata, file.idx, mod, edited_files, true)
+        return name in kept
+    end
+
     """
     Return whether the edited lines can change a global that other lines read.
-    Treat an added import as unchanged when its name already has the value at the import's origin.
-    Treat a removed import as unchanged when its name is unbound or the fallback export has the same value.
+    An added import cannot if its name already has the value at the import's origin.
+    A removed import cannot if its name is unbound, another line binds it or the fallback export has the same value.
     """
     function rebinds_globals(edits::AbstractVector{<:NamedTuple})::Bool
         world = Base.get_world_counter()
-        return any(edits) do (; mod, rex, added)
+        edited_files = unique(edit.file for edit in edits)
+        added_names = Set{Tuple{Module,Symbol}}()
+        for (; mod, rex, added) in edits
+            added && union!(added_names, ((mod, name) for name in add_imported_names!(Set{Symbol}(), rex.ex)))
+        end
+        return any(edits) do (; mod, rex, added, file)
             statement = unwrap(rex.ex)
             isexpr(statement, :import) ||
                 (isexpr(statement, :using) && all(arg -> isexpr(arg, :(:)), statement.args)) || return true
@@ -2592,9 +2611,10 @@ end
                     origin = Symbol[prefix...; path...]
                     return current isa UnboundGlobal || origin_value(world, mod, origin) !== current
                 end
-                current isa UnboundGlobal && return false
+                (current isa UnboundGlobal || (mod, name) in added_names) && return false
                 exporter = implicit_export_source(mod, name)
-                return exporter === nothing || global_path_value(world, exporter, [name]) !== current
+                exporter !== nothing && global_path_value(world, exporter, [name]) === current && return false
+                return !stays_bound(name, mod, file, edited_files)
             end
         end
     end
