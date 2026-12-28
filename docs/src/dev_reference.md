@@ -175,6 +175,8 @@ Filter = item -> item isa Function && nameof(item) in (
 
 ```@docs
 Revise.get_def
+Revise.record_failed_lookup!
+Revise.tracked_location
 ```
 
 ### Parsing source code

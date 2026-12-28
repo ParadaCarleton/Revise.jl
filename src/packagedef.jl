@@ -4056,7 +4056,7 @@ function get_def(method::Method; modified_files=revision_queue)
     # We need to find the right file.
     if method.module === Base || method.module === Core || method.module === Core.Compiler
         @warn "skipping $method to avoid parsing too much code" maxlog=1 _id=method
-        CodeTracking.invoked_setindex!(CodeTracking.method_info, missing, MethodInfoKey(method))
+        record_failed_lookup!(method)
         return false
     end
     parentfile, included_files = modulefiles(method.module)
@@ -4071,7 +4071,7 @@ function get_def(method::Method; modified_files=revision_queue)
     rootmod = Base.moduleroot(method.module)
     if rootmod === Base || rootmod === Core || rootmod === Core.Compiler
         @warn "skipping $method to avoid parsing too much code" maxlog=1 _id=method
-        CodeTracking.invoked_setindex!(CodeTracking.method_info, missing, MethodInfoKey(method))
+        record_failed_lookup!(method)
         return false
     end
     # As a last resort, try every file in the package
@@ -4081,8 +4081,21 @@ function get_def(method::Method; modified_files=revision_queue)
     end
     @warn "$(method.sig)$(isdefined(method, :external_mt) ? " (overlayed)" : "") was not found"
     # So that we don't call it again, store missingness info in CodeTracking
-    CodeTracking.invoked_setindex!(CodeTracking.method_info, missing, MethodInfoKey(method))
+    record_failed_lookup!(method)
     return false
+end
+
+"""
+Store that the source of `method` was not found, so that the next lookup skips the search.
+A definition that a revision has recorded in the meantime stays.
+"""
+function record_failed_lookup!(method::Method)
+    key = MethodInfoKey(method)
+    @lock revise_lock begin
+        Base.invokelatest(haskey, CodeTracking.method_info, key) ||
+            CodeTracking.invoked_setindex!(CodeTracking.method_info, missing, key)
+    end
+    return nothing
 end
 
 function get_def(method, pkgdata, filename)
@@ -4134,6 +4147,15 @@ function add_definitions_from_repl(filename::String)
 end
 add_definitions_from_repl(filename::AbstractString) = add_definitions_from_repl(convert(String, filename)::String)
 
+"""
+First location that a revision has recorded for `method`, or `nothing`.
+`whereis` would force tracking; these entries exist only if there have been updates.
+"""
+function tracked_location(method::Method)
+    locdefs = get(CodeTracking.method_info, MethodInfoKey(method), nothing)
+    return locdefs isa Vector && !isempty(locdefs) ? locdefs[1][1] : nothing
+end
+
 function update_stacktrace_lineno!(trace)
     local nrep
     for i = 1:length(trace)
@@ -4154,11 +4176,8 @@ function update_stacktrace_lineno!(trace)
         end
         if linfo isa Core.MethodInstance
             m = linfo.def
-            # Why not just call `whereis`? Because that forces tracking. This is being
-            # clever by recognizing that these entries exist only if there have been updates.
-            updated = get(CodeTracking.method_info, MethodInfoKey(m), nothing)
-            if updated !== nothing
-                lnn = updated[1][1]     # choose the first entry by default
+            lnn = tracked_location(m)
+            if lnn !== nothing
                 lineoffset = lnn.line - m.line
                 t = StackTraces.StackFrame(t.func, lnn.file, t.line+lineoffset, t.linfo, t.from_c, t.inlined, t.pointer)
                 if has_nrep
@@ -4174,14 +4193,8 @@ function update_stacktrace_lineno!(trace)
 end
 
 function method_location(method::Method)
-    # Why not just call `whereis`? Because that forces tracking. This is being
-    # clever by recognizing that these entries exist only if there have been updates.
-    updated = get(CodeTracking.method_info, MethodInfoKey(method), nothing)
-    if updated !== nothing
-        lnn = updated[1][1]
-        return lnn.file, lnn.line
-    end
-    return method.file, method.line
+    lnn = tracked_location(method)
+    return lnn === nothing ? (method.file, method.line) : (lnn.file, lnn.line)
 end
 
 # Set the prompt color to indicate the presence of unhandled revision errors
