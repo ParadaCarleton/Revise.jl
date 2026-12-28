@@ -498,6 +498,14 @@ lost at all.
 const rewritten_caches = Set{PkgId}()
 
 """
+    Revise.stale_methods
+
+The files with a definition whose old methods can still run, and the [`Revise.StaleMethodError`](@ref) of each.
+Only a restart removes these methods. So the error returns to [`Revise.queue_errors`](@ref) after each revision of the file.
+"""
+const stale_methods = Dict{Tuple{PkgData,String},StaleMethodError}()   # locking is covered by revise_lock
+
+"""
     Revise.included_files
 
 Global variable, `included_files` gets populated by callbacks we register with `include`.
@@ -927,7 +935,7 @@ end
     end
 
     # Collect top-level assignment targets without descending into local scopes.
-    function add_assigned_names!(names::Set{Symbol}, @nospecialize(ex))
+    function add_assigned_names!(names::AbstractSet{Symbol}, @nospecialize(ex::Any))
         isa(ex, Expr) || return names
         if is_doc_expr(ex)
             return add_assigned_names!(names, ex.args[4])
@@ -953,7 +961,7 @@ end
         return names
     end
 
-    function add_assignment_target!(names::Set{Symbol}, @nospecialize(lhs))
+    function add_assignment_target!(names::AbstractSet{Symbol}, @nospecialize(lhs::Any))
         if lhs isa Symbol
             push!(names, lhs)
         elseif isexpr(lhs, :(::), 2)
@@ -1881,13 +1889,16 @@ function visit_package!(ordered::AbstractVector{PkgData}, visited::AbstractSet{P
     return nothing
 end
 
+const ReplayedExpression = @NamedTuple{expressions::ExprsInfos, expression::RelocatableExpr}
+
 """
 Reevaluate the methods and types selected in `reeval_list` at `world`.
 Reevaluate fresh methods with an obsolete type from `handled_types` in their signatures.
+Record successfully replayed expressions in `replayed`, if supplied.
 """
 function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String}},
         reeval_list::AbstractSet{<:Union{Method,Type}}, handled_types::AbstractSet{<:Type},
-        world::UInt, worker_ps::AbstractVector)
+        world::UInt, worker_ps::AbstractVector; replayed::Union{Nothing,AbstractSet{ReplayedExpression}}=nothing)
     reeval_infos = ReevalInfo[]
     evaluated_world = Base.get_world_counter()
     replaced_names = [(Base.unwrap_unionall(handled_type)::DataType).name for handled_type in handled_types]
@@ -1960,7 +1971,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
         end
     end
     failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
-    evaluated_type_expressions = IdSet{@NamedTuple{expressions::ExprsInfos, expression::RelocatableExpr}}()
+    evaluated_type_expressions = IdSet{ReplayedExpression}()
     for (; reeval, mod, exs_infos, rex, pkgdata, file) in reeval_infos
         reeval isa Type || continue
         type_expression = (; expressions=exs_infos, expression=rex)
@@ -1972,6 +1983,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                 newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
                 exs_infos[rex] = newexinfos
                 replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                replayed === nothing || push!(replayed, type_expression)
             catch err
                 # Re-evaluation failed, likely due to type incompatibility
                 # Clear exs_infos cache for this `rex` so that we will retry evaluation when methods become compatible
@@ -2016,6 +2028,7 @@ function redefine_bindings!(revision_errors::AbstractVector{Tuple{PkgData,String
                 newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
                 exs_infos[rex] = newexinfos
                 replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                replayed === nothing || push!(replayed, (; expressions=exs_infos, expression=rex))
             catch err
                 # Re-evaluation failed, likely due to type incompatibility
                 # Clear exs_infos cache for this `rex` so that we will retry evaluation when methods become compatible
@@ -2075,9 +2088,13 @@ end
 
 const DroppedExpression = @NamedTuple{mod::Module, rex::RelocatableExpr}
 
+"""The lines whose old signatures Revise could not extract, and the error to report once a revision changes one."""
+const UnreadableLines = Dict{@NamedTuple{mod::Module, rex::RelocatableExpr},StaleMethodError}
+
 """
 Store the files to evaluate in order and the state from the deletion stage.
 `reincluded` holds the packages whose `include` lines the revision changed.
+`unreadable` holds the lines whose old signatures are unknown.
 """
 Base.@kwdef mutable struct RevisionPass
     const worklist::Vector{RevisionEntry} = RevisionEntry[]
@@ -2087,7 +2104,9 @@ Base.@kwdef mutable struct RevisionPass
     const world::UInt
     const predictions::TypePredictions
     const throw::Bool
+    const unreadable::UnreadableLines = UnreadableLines()
     const reincluded::IdSet{PkgData} = IdSet{PkgData}()
+    const replayed::IdSet{ReplayedExpression} = IdSet{ReplayedExpression}()
     round::Int = 0
     interrupt::Bool = false
     const dropped::Set{DroppedExpression} = Set{DroppedExpression}()
@@ -2102,7 +2121,8 @@ end
 @static if isdefined(Base, :delete_binding)
     struct UnboundGlobal end   # the value of a global path unbound in some world
 
-    # A tracked top-level assignment and the global paths (`[:N]`, `[:Mod, :N]`) its source reads.
+    # A tracked top-level assignment, type definition or method definition, and the global paths
+    # (`[:N]`, `[:Mod, :N]`) its source reads.
     struct GlobalAssignment
         mod::Module
         exs_infos::ExprsInfos
@@ -2111,7 +2131,7 @@ end
         file::String
         reads::Vector{Vector{Symbol}}
         call_paths::Union{Nothing,Set{Vector{Symbol}}}
-        method::Bool   # a method definition, whose `reads` are those of its signature
+        defines_type_or_method::Bool
     end
 
     # The global paths that `ex` reads, or `nothing` when `ex` is no top-level assignment.
@@ -2134,13 +2154,119 @@ end
         if isexpr(uex, :macrocall) && definitions !== nothing
             any(definition -> definition isa SigInfo, definitions) || return nothing
         end
-        # Look for the definition in the last argument of wrappers such as `@inline`.
-        while isa(uex, Expr) && uex.head === :macrocall && length(uex.args) >= 3 && isa(uex.args[end], Expr)
-            uex = unwrap(uex.args[end])
-        end
+        uex = wrapped_definition(uex)
         isa(uex, Expr) && uex.head in (:function, :(=)) && !isempty(uex.args) || return nothing
         is_method_signature(uex.args[1]) || return nothing
         return collect(add_global_reads!(Set{Vector{Symbol}}(), uex.args[1]))
+    end
+
+    """Return the definition in the last argument of wrappers such as `@inline` and `@kwdef`."""
+    function wrapped_definition(@nospecialize(ex::Any))
+        while isa(ex, Expr) && ex.head === :macrocall && length(ex.args) >= 3 && isa(ex.args[end], Expr)
+            ex = unwrap(ex.args[end])
+        end
+        return ex
+    end
+
+    """Return the header of a type definition, such as `Name{T} <: Super`, or `nothing` for other expressions."""
+    function type_header(@nospecialize(definition::Any))
+        isa(definition, Expr) && definition.head in (:struct, :abstract, :primitive) || return nothing
+        return definition.args[definition.head === :struct ? 2 : 1]
+    end
+
+    """Add to `names` the globals that a top-level assignment or type definition binds."""
+    function add_bound_names!(names::AbstractSet{Symbol}, ex::Expr)
+        source = unwrap(ex)
+        name = type_name(type_header(wrapped_definition(source)))
+        return name isa Symbol ? push!(names, name) : add_assigned_names!(names, source)
+    end
+
+    """
+    Return the global paths that fix the type defined in `ex`.
+    These are the paths in its header, its field types and the signatures of its inner constructors.
+    Return `nothing` when `ex` defines no type or a macro call recorded no such type.
+    """
+    function type_reads(ex::Expr, mod::Module, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
+        source = unwrap(ex)
+        definition = wrapped_definition(source)
+        header = type_header(definition)
+        header === nothing && return nothing
+        name = type_name(header)
+        if isexpr(source, :macrocall) && definitions !== nothing
+            any(info -> info isa TypeInfo && info.typname.module === mod && info.typname.name === name, definitions) ||
+                return nothing
+        end
+        reads = add_global_reads!(Set{Vector{Symbol}}(), header)
+        definition.head === :struct && add_member_reads!(reads, definition.args[3])
+        declaration = isexpr(header, :<:) ? header.args[1] : header
+        locals = Set{Symbol}()
+        name isa Symbol && push!(locals, name)
+        if isexpr(declaration, :curly)
+            for parameter in @view declaration.args[2:end]
+                parameter_name = type_name(parameter)
+                parameter_name isa Symbol && push!(locals, parameter_name)
+            end
+        end
+        return [path for path in reads if first(path) ∉ locals]
+    end
+
+    """Return the name declared by a type header or a type parameter bound."""
+    function type_name(@nospecialize(header::Any))
+        isexpr(header, (:<:, :>:, :curly)) && return type_name((header::Expr).args[1])
+        isexpr(header, :comparison, 5) && return (header::Expr).args[3]
+        return header
+    end
+
+    """Add the type reads of constructor arguments. Skip argument names and defaults."""
+    function add_constructor_argument_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(argument::Any))
+        argument isa Expr || return nothing
+        if argument.head === :(::)
+            add_global_reads!(reads, argument.args[end])
+        elseif argument.head in (:kw, :(=), :(...))
+            add_constructor_argument_reads!(reads, argument.args[1])
+        elseif argument.head in (:parameters, :macrocall)
+            for nested in argument.args
+                add_constructor_argument_reads!(reads, nested)
+            end
+        end
+        return nothing
+    end
+
+    """Add the global type reads of an inner constructor's signature."""
+    function add_constructor_reads!(reads::AbstractSet{Vector{Symbol}}, signature::Expr)
+        scoped_reads = Set{Vector{Symbol}}()
+        locals = Set{Symbol}()
+        while signature.head !== :call
+            for expression in @view signature.args[2:end]
+                if signature.head === :where
+                    name = type_name(expression)
+                    name isa Symbol && push!(locals, name)
+                end
+                add_global_reads!(scoped_reads, expression)
+            end
+            signature = signature.args[1]::Expr
+        end
+        add_global_reads!(scoped_reads, signature.args[1])
+        for argument in @view signature.args[2:end]
+            add_constructor_argument_reads!(scoped_reads, argument)
+        end
+        union!(reads, (path for path in scoped_reads if first(path) ∉ locals))
+        return nothing
+    end
+
+    """Add the global paths in the field types and constructor signatures of a struct's body."""
+    function add_member_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(member::Any))
+        isa(member, Expr) || return reads
+        if member.head === :(::)
+            add_global_reads!(reads, member.args[end])
+        elseif member.head in (:function, :(=)) && is_method_signature(member.args[1])
+            add_constructor_reads!(reads, member.args[1])
+        elseif member.head === :(=)   # a field with a default value
+            add_member_reads!(reads, member.args[1])
+        elseif member.head in (:block, :const, :macrocall)
+            foreach(argument -> add_member_reads!(reads, argument), member.args)
+        end
+        return reads
     end
 
     is_method_signature(@nospecialize(sig)) = isa(sig, Expr) &&
@@ -2148,7 +2274,7 @@ end
 
     # Add each symbol and dotted path (`A.B.c`) in `ex` outside quoted code. Local names
     # count too: a local never names a changed global, unless it shadows one.
-    function add_global_reads!(reads::Set{Vector{Symbol}}, @nospecialize(ex))
+    function add_global_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
         path = global_path(ex)
         if path !== nothing
             push!(reads, path)
@@ -2195,6 +2321,13 @@ end
         return isexpr(ex, :->) || isexpr(ex, :function)
     end
 
+    """Return `ex` without the functions that it defines, whose bodies wait for a call."""
+    function without_functions(@nospecialize(ex::Any))
+        isa(ex, Expr) || return ex
+        ex.head in (:->, :function) || (ex.head === :(=) && is_method_signature(ex.args[1])) ? nothing :
+            Expr(ex.head, map(without_functions, ex.args)...)
+    end
+
     # `[:A, :B, :c]` for `A.B.c` or `[:c]` for `c`; `nothing` for anything else.
     function global_path(@nospecialize(ex))
         isa(ex, Symbol) && return [ex]
@@ -2218,20 +2351,28 @@ end
     """Return whether `mod` belongs to `Base` or `Core`."""
     in_base(mod::Module) = Base.moduleroot(mod) in (Base, Core)
 
+    """Return whether `callee` is a bound function, type or object from outside `Base` and `Core`."""
+    function is_revisable(@nospecialize(callee::Any))
+        described = callee isa Type ? Base.unwrap_unionall(callee) : typeof(callee)
+        return !(callee isa UnboundGlobal) && described isa DataType && !in_base(parentmodule(described))
+    end
+
+    """Return whether an assignment with these `call_paths` can call the object `callee`, which it reads at `path`."""
+    may_call(call_paths::Union{Nothing,AbstractSet{Vector{Symbol}}}, path::AbstractVector{Symbol}, @nospecialize(callee::Any)) =
+        call_paths !== nothing && (callee isa Function || path in call_paths)
+
     const CallWorlds = @NamedTuple{receiver::Type, seen::UInt, latest::UInt}
 
     """
     Return whether a call of `callee` can run other code at world `latest` than at world `seen`.
     Julia ends the validity of compiled code when a method or constant that it uses changes, so
     this covers the functions that `callee` calls, as far as inference resolved the calls.
-    Return `false` for the functions and types of `Base` and `Core`.
     """
     function runs_changed_code(@nospecialize(callee::Any), seen::UInt, latest::UInt,
             checks::AbstractDict{CallWorlds,Bool})
         seen == latest && return false
-        described = callee isa Type ? Base.unwrap_unionall(callee) : typeof(callee)
-        described isa DataType && !in_base(parentmodule(described)) || return false
-        receiver = callee isa Type ? Type{<:callee} : described
+        is_revisable(callee) || return false
+        receiver = callee isa Type ? Type{<:callee} : typeof(callee)
         return get!(checks, (; receiver, seen, latest)) do
             calls_changed(Tuple{receiver,Vararg{Any}}, seen, latest) ||
                 calls_changed(Tuple{typeof(Core.kwcall),Any,receiver,Vararg{Any}}, seen, latest)
@@ -2283,37 +2424,146 @@ end
         return reached
     end
 
-    """Find top-level assignments and method signatures in package and source order."""
+    """
+    Find top-level assignments, type definitions and method signatures in the order in which the packages evaluate them.
+    """
     function global_assignments(packages::AbstractVector{PkgData})
         assignments = GlobalAssignment[]
         for pkgdata in packages
-            defaultmode = default_revise_mode(pkgdata)
-            for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
-                for (mod, exs_infos) in fileinfo.mod_exs_infos
-                    revise_mode(mod, defaultmode) in (:eval, :evalassign) || continue
-                    for (rex, definitions) in exs_infos
-                        reads = assignment_reads(rex.ex)
-                        method = false
-                        if reads === nothing
-                            reads = method_reads(rex.ex, definitions)
-                            method = true
-                        end
-                        (reads === nothing || isempty(reads)) && continue
-                        runs = !method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
-                        call_paths = runs ? Set{Vector{Symbol}}() : nothing
-                        if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
-                            call_paths = nothing
-                        end
-                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, method))
-                    end
-                end
+            visited = BitSet()
+            for idx in eachindex(pkgdata.fileinfos)
+                add_file_assignments!(assignments, visited, pkgdata, idx)
             end
         end
         return assignments
     end
 
     """
-    Reevaluate tracked assignments and method definitions in load order when a dependency changes.
+    Append the assignments and definitions of the file at `idx`.
+    Read each file that it includes at the position of the `include` line. Skip the files in `visited`.
+    """
+    function add_file_assignments!(assignments::AbstractVector{GlobalAssignment}, visited::AbstractSet{Int},
+            pkgdata::PkgData, idx::Int)::Nothing
+        idx in visited && return nothing
+        push!(visited, idx)
+        file = String(srcfiles(pkgdata)[idx])
+        inclusion = fileinfo(pkgdata, idx)
+        defaultmode = default_revise_mode(pkgdata)
+        for (mod, exs_infos) in inclusion.mod_exs_infos
+            evaluates = revise_mode(mod, defaultmode) in (:eval, :evalassign)
+            for (rex, definitions) in exs_infos
+                reads = assignment_reads(rex.ex)
+                defines_type_or_method = reads === nothing
+                if defines_type_or_method
+                    reads = type_reads(rex.ex, mod, definitions)
+                    reads === nothing && (reads = method_reads(rex.ex, definitions))
+                end
+                if reads === nothing || !defines_type_or_method
+                    for (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, file, mod, rex.ex)
+                        runs_include(pkgdata, file, mod, rex, path, destination) || continue
+                        for child in fileindices(pkgdata, path)
+                            includemodule(pkgdata, child) === destination &&
+                                add_file_assignments!(assignments, visited, pkgdata, child)
+                        end
+                    end
+                end
+                evaluates && reads !== nothing && !isempty(reads) || continue
+                runs = !defines_type_or_method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
+                call_paths = runs ? Set{Vector{Symbol}}() : nothing
+                if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
+                    call_paths = nothing
+                end
+                push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type_or_method))
+            end
+        end
+        return nothing
+    end
+
+    """
+    Return whether the `include` of `path` into `destination` in the line `rex` of `file` fixes when the file ran.
+    An `include` inside a function, such as a `do` block, counts only if no line includes the file directly.
+    """
+    function runs_include(pkgdata::PkgData, file::AbstractString, mod::Module, rex::RelocatableExpr,
+            path::AbstractString, destination::Module)::Bool
+        includes_directly(includer::AbstractString, owner::Module, line::RelocatableExpr) =
+            (path, destination) in add_include_targets!(Tuple{String,Module}[], pkgdata, includer, owner, without_functions(line.ex))
+        return includes_directly(file, mod, rex) || !any(zip(srcfiles(pkgdata), pkgdata.fileinfos)) do (other, inclusion)
+            any(includes_directly(other, owner, line) for (owner, exs_infos) in inclusion.mod_exs_infos for line in keys(exs_infos))
+        end
+    end
+
+    """
+    Load the lines of the edited packages and of the packages that use them. Return these packages in load order.
+    A package that nobody has edited can hold its source in its precompile cache alone.
+    """
+    function load_dependent_sources!(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
+        affected = Set(PkgId(pkgdata) for (pkgdata, _, _, _, _, _) in parsed)
+        dependents = PkgData[]
+        for pkgdata in packages_in_load_order()
+            id = PkgId(pkgdata)
+            id in affected || any(in(affected), pkgdata.requirements) || continue
+            push!(affected, id)
+            push!(dependents, pkgdata)
+            for (file, inclusion) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
+                is_requires_file(file) || isempty(inclusion.cachefile) || !is_not_populated(inclusion) ||
+                    try_parse_from_cache!(pkgdata, file, inclusion)
+            end
+        end
+        return dependents
+    end
+
+    """
+    Extract the signature of each type and method that reads a global which the revision can change.
+    These globals are the ones that an edited line binds, the constants that a function from outside
+    `Base` computes, and the globals that read one of them.
+    `packages` holds the edited packages and the packages that use them.
+    Extraction reads the current value of a global. So the old signatures, which the revision
+    deletes, are lost once the global changes.
+    Return the lines that Revise could not read. They matter only if the revision then changes one of their globals.
+    """
+    function extract_dependent_sigs!(packages::AbstractVector{PkgData},
+            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::UnreadableLines
+        unreadable = UnreadableLines()
+        rebound = Set{Symbol}()
+        edited = false
+        for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+            mod_exs_infos_new isa ModuleExprsInfos || continue
+            for (lines, others) in ((mod_exs_infos_old, mod_exs_infos_new), (mod_exs_infos_new, mod_exs_infos_old))
+                for (mod, exs_infos) in lines, rex in keys(exs_infos)
+                    haskey(get(others, mod, empty_exs_infos), rex) && continue
+                    edited = true
+                    add_bound_names!(rebound, rex.ex)
+                end
+            end
+        end
+        edited || return unreadable
+        world = Base.get_world_counter()
+        for (; mod, exs_infos, rex, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
+            # An edited function can change each constant that it computes, also through other functions.
+            function can_change(path::AbstractVector{Symbol})
+                any(in(rebound), path) && return true
+                callee = call_paths === nothing ? UnboundGlobal() : global_path_value(world, mod, path)
+                return may_call(call_paths, path, callee) && is_revisable(callee)
+            end
+            any(can_change, reads) || continue
+            add_bound_names!(rebound, rex.ex)
+            defines_type_or_method && exs_infos[rex] === nothing || continue
+            line = ExprsInfos(rex => nothing)
+            try
+                instantiate_sigs!(ModuleExprsInfos(mod => line))
+                exs_infos[rex] = line[rex]
+            catch err
+                err isa InterruptException && rethrow()
+                bt = catch_backtrace()
+                log_caught(err, bt, "ExtractSigsFailed"; file, deltainfo=(mod, rex))
+                unreadable[(; mod, rex)] = StaleMethodError(err, bt)
+            end
+        end
+        return unreadable
+    end
+
+    """
+    Reevaluate tracked assignments, type definitions and method definitions in load order when a dependency changes.
     Compare current bindings with their values at `world`, before the revision.
     For a function that an assignment calls or passes on, also compare the code that it runs.
     Use `evaluated_world` for new expressions evaluated during this revision.
@@ -2328,32 +2578,29 @@ end
         pass !== nothing && pass.interrupt && return revision_errors
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         Base.get_world_counter() == world && return revision_errors
-        # Only a redefined type or an evaluated assignment changes a global that a method signature reads.
+        # Only a redefined type or an evaluated assignment changes a global that a type or a method signature reads.
         rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
-        # A dependent package can still have unparsed initializers in its precompile cache.
-        packages = packages_in_load_order()
-        affected = Set(PkgId(pkgdata) for (pkgdata, _, _, _, _, _) in parsed)
-        for pkgdata in packages
-            id = PkgId(pkgdata)
-            id in affected || any(in(affected), pkgdata.requirements) || continue
-            push!(affected, id)
-            for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
-                is_requires_file(file) || isempty(fi.cachefile) || !is_not_populated(fi) || try_parse_from_cache!(pkgdata, file)
-            end
-        end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
-        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, method) in global_assignments(packages)
-            method && !rebound && continue
+        function report!(pkgdata::PkgData, file::AbstractString, err::Exception, @nospecialize(bt::Any))
+            push!(revision_errors, (pkgdata, file))
+            queue_errors[(pkgdata, file)] = (err, bt)
+            push!(failures, (err, bt))
+            return nothing
+        end
+        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, defines_type_or_method) in global_assignments(packages_in_load_order())
+            defines_type_or_method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
-            # A redefined type already re-evaluated the methods that dispatch on it. Those that name it
-            # through an alias read the old type then, unless the alias was already recomputed.
+            # A redefined type already re-evaluated the types that hold it and the methods that dispatch
+            # on it. Those that name it through an alias read the old type then, unless the alias was
+            # already recomputed.
+            already_replayed = defines_type_or_method && pass !== nothing &&
+                (; expressions=exs_infos, expression=rex) in pass.replayed
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
-                before === after && return call_paths !== nothing && (before isa Function || path in call_paths) &&
-                    runs_changed_code(before, seen, latest, checks)
-                return !(method && before isa Type && before in handled_types &&
+                before === after && return may_call(call_paths, path, before) && runs_changed_code(before, seen, latest, checks)
+                return !(already_replayed && before isa Type && before in handled_types &&
                     global_path_value(redefined_world, mod, path) === after)
             end
             any(changed, reads) || continue
@@ -2361,7 +2608,7 @@ end
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
                 try
-                    if method && (old = get(exs_infos, rex, nothing)) !== nothing
+                    if defines_type_or_method && (old = get(exs_infos, rex, nothing)) !== nothing
                         for info in old
                             info isa SigInfo && handle_method_deletion!(info, rex, survivors, latest)
                         end
@@ -2369,6 +2616,11 @@ end
                     newexinfos, _, thunk = eval_with_signatures(mod, rex.ex; mode=:eval)
                     exs_infos[rex] = newexinfos
                     replay_on_workers(mod, isexpr(thunk, :thunk) ? thunk : rex.ex)
+                    stale = pass === nothing ? nothing : get(pass.unreadable, (; mod, rex), nothing)
+                    if stale !== nothing
+                        stale_methods[(pkgdata, file)] = stale
+                        report!(pkgdata, file, stale, stale.backtrace)
+                    end
                 catch err
                     # A later revision sees the deleted expression as new and evaluates it again.
                     delete!(exs_infos, rex)
@@ -2379,9 +2631,7 @@ end
                     # The retry of a waiting line evaluates it again and reports its error.
                     if pass === nothing || interrupted || !is_waiting(pass, mod, rex)
                         pass === nothing || push!(pass.dropped, (; mod, rex))
-                        push!(revision_errors, (pkgdata, file))
-                        queue_errors[(pkgdata, file)] = (err, bt)
-                        push!(failures, (err, bt))
+                        report!(pkgdata, file, err, bt)
                     end
                 end
             end
@@ -2392,6 +2642,8 @@ end
         return revision_errors
     end
 else
+    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = UnreadableLines()
+    load_dependent_sources!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = PkgData[]
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
             ::UInt, ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
@@ -2890,7 +3142,10 @@ function record_entry!(pass::RevisionPass, entry::RevisionEntry)
     if isempty(pending)
         realias_orphaned_bindings!(mod_exs_infos_new, fi.mod_exs_infos)  # issue #239
         # A failed re-evaluation of an unchanged line keeps its error.
-        (pkgdata, file) in pass.revision_errors || delete!(queue_errors, (pkgdata, file))
+        if (pkgdata, file) ∉ pass.revision_errors
+            stale = get(stale_methods, (pkgdata, file), nothing)
+            stale === nothing ? delete!(queue_errors, (pkgdata, file)) : (queue_errors[(pkgdata, file)] = (stale, stale.backtrace))
+        end
     else
         if pass.interrupt && (pkgdata, file) in pass.revision_errors
             interrupted_error, _ = queue_errors[(pkgdata, file)]
@@ -3120,6 +3375,10 @@ function _revise(; throw::Bool=false)
             end
         end
 
+        # Read the old signatures that the edited globals fix, before those globals change.
+        unreadable = __bpart__[] && !isempty(parsed) ?
+            extract_dependent_sigs!(load_dependent_sources!(parsed), parsed) : UnreadableLines()
+
         # Apply the deletions
         retractions = Retraction[]
         for (pkgdata, file, idx, mod_exs_infos_new, mod_exs_infos_old, fileok) in parsed
@@ -3178,7 +3437,7 @@ function _revise(; throw::Bool=false)
         end
 
         # Do the evaluation
-        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw)
+        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, unreadable)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
@@ -3218,7 +3477,7 @@ function _revise(; throw::Bool=false)
         end
         # `reeval_list` also includes surviving duplicate definitions (issue #1105).
         if !isempty(reeval_list) || !isempty(handled_types)
-            redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps)
+            redefine_bindings!(revision_errors, reeval_list, handled_types, world, worker_ps; replayed=pass.replayed)
         end
         redefined_world = Base.get_world_counter()
         # Assignments whose unchanged source reads a struct or constant redefined above.

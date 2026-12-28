@@ -4800,6 +4800,204 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("types follow the aliases that they read")
+        @testset "types follow the aliases that they read" begin
+            @test isempty(Revise.type_reads(:(struct Scoped{Row}; row::Row; end), @__MODULE__, nothing))
+            scoped_reads = Revise.type_reads(:(struct ScopedConstructor
+                row::Int
+                ScopedConstructor(Row::Int) = new(Row)
+                ScopedConstructor(row::Rows) where {Rows<:AbstractVector} = new(length(row))
+            end), @__MODULE__, nothing)
+            @test Set(scoped_reads) == Set([[:Int], [:AbstractVector]])
+            fake_type = :(@discard_definition struct Ghost; row::Row; end)
+            @test Revise.type_reads(fake_type, @__MODULE__, nothing) == [[:Row]]   # The macro can define the type.
+            @test Revise.type_reads(fake_type, @__MODULE__, Revise.TypeInfo[]) === nothing
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "TypeReads", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "TypeReads.jl")
+                source(row::AbstractString, schema_field::AbstractString) = """
+                    module TypeReads
+                    const Row = $row
+                    const Rows = Vector{Row}
+                    const WRAPPER_RUNS = Ref(0)
+                    macro discard_definition(ex)
+                        return :(WRAPPER_RUNS[] += 1)
+                    end
+                    @discard_definition struct Ghost; row::Row; end
+                    abstract type Reader{T} end
+                    "A documented struct."
+                    struct Holder; row::Row; end
+                    struct Outer; holder::Holder; rows::Rows; end
+                    Base.@kwdef struct Defaults; rows::Rows = Row[]; label::Symbol = :none; end
+                    struct Checked
+                        content::Any
+                        Checked(row::Row) = new(row)
+                    end
+                    struct Schema; content::$schema_field; end
+                    struct SchemaHolder; content::fieldtype(Schema, 1); end
+                    struct CheckedSchema
+                        content::Any
+                        CheckedSchema(content::fieldtype(Schema, 1)) = new(content)
+                    end
+                    struct Bounded{T<:Rows}; content::T; end
+                    struct RowReader <: Reader{Row} end
+                    abstract type RowsReader <: Reader{Rows} end
+                    mutable struct Kept; const Row::Int; label::Symbol; end
+                    struct Scoped{Row}; row::Row; end
+                    struct ScopedConstructor
+                        row::Int
+                        ScopedConstructor(Row::Int) = new(Row)
+                    end
+                    first_row(outer::Outer) = outer.holder.row
+                    const HOLDERS = Holder[]
+                    end
+                    """
+                write(fn, source("@NamedTuple{a::Int}", "Int"))
+                sleep(mtimedelay)
+                @eval using TypeReads
+                sleep(mtimedelay)
+                latest(name::Symbol) = @invokelatest getglobal(TypeReads, name)
+                kept = latest(:Kept)
+                scoped = @invokelatest which(latest(:Scoped), (Int,))
+                scoped_constructor = @invokelatest which(latest(:ScopedConstructor), (Int,))
+                for (text, row) in ("@NamedTuple{a::Int, b::Float64}" => (; a=1, b=2.0), "@NamedTuple{a::Int}" => (; a=1), "Int8" => Int8(3))
+                    write(fn, source(text, "Int16"))
+                    @yry()
+                    @test isempty(Revise.queue_errors)
+                    Row = typeof(row)
+                    @test latest(:Row) === Row
+                    @test latest(:WRAPPER_RUNS)[] == 1
+                    @test fieldtype(latest(:Holder), :row) === Row
+                    @test fieldtypes(latest(:Outer)) === (latest(:Holder), Vector{Row})
+                    @test (@invokelatest latest(:Defaults)()).rows isa Vector{Row}
+                    @test (@invokelatest latest(:Checked)(row)).content === row
+                    @test length(@invokelatest methods(latest(:Checked))) == 1
+                    @test fieldtype(latest(:SchemaHolder), :content) === Int16
+                    @test (@invokelatest latest(:CheckedSchema)(Int16(1))).content === Int16(1)
+                    @test_throws MethodError @invokelatest latest(:CheckedSchema)(1)
+                    @test latest(:Bounded).var.ub === Vector{Row}
+                    @test supertype(latest(:RowReader)) === latest(:Reader){Row}
+                    @test supertype(latest(:RowsReader)) === latest(:Reader){Vector{Row}}
+                    @test eltype(latest(:HOLDERS)) === latest(:Holder)
+                    outer = @invokelatest latest(:Outer)((@invokelatest latest(:Holder)(row)), [row])
+                    @test (@invokelatest latest(:first_row)(outer)) === row
+                    @test length(@invokelatest methods(latest(:first_row))) == 1
+                    @test latest(:Kept) === kept
+                    @test (@invokelatest which(latest(:Scoped), (Int,))) === scoped
+                    @test (@invokelatest which(latest(:ScopedConstructor), (Int,))) === scoped_constructor
+                end
+                pkgdata = Revise.pkgdatas[Base.PkgId(TypeReads)]
+                assignments = Revise.global_assignments([pkgdata])
+                @test any(info -> info.defines_type_or_method && [:Holder] in info.reads, assignments)
+                @test any(info -> !info.defines_type_or_method && [:Holder] in info.reads, assignments)
+                # A new spelling of the same alias keeps every type.
+                names = (:Holder, :Outer, :Defaults, :Checked, :Bounded, :RowReader, :RowsReader, :Kept)
+                before = latest.(names)
+                write(fn, source("Union{Int8}", "Int16"))
+                @yry()
+                @test latest.(names) === before
+            finally
+                rm_precompile("TypeReads")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("types follow the aliases of other files")
+        @testset "types follow the aliases of other files ($name)" for (name, initializer) in
+                ("AliasFiles" => nothing, "ComputedAliasFiles" => "rowtype()", "IndexedAliasFiles" => "(rowtype,)[1]()")
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, name, "src")
+                mkpath(dn)
+                put(file::AbstractString, lines::AbstractString...) = write(joinpath(dn, file), join(lines, "\n") * "\n")
+                put_rows(Row::Type; Guarded::Type=Int) = put("rows.jl", "guardedtype() = (READABLE[] = true; $Guarded)",
+                    (initializer === nothing ? ("const Row = $Row",) : ("rowtype() = $Row", "const Row = $initializer"))...)
+                put("$name.jl", "module $name", "const LATER = () -> include(\"aliases.jl\")", "const LATEST = (() -> include(\"aliases.jl\"),)",
+                    "const CACHED = OncePerProcess{Any}() do; include(\"aliases.jl\"); end",
+                    "include(\"rows.jl\")", (initializer === nothing ? "" : "const LOADED = ") * "include(\"aliases.jl\")", "struct Holder; row::Alias; end",
+                    "foreach(1:1) do _; include(\"looped.jl\"); end", "struct LoopedHolder; row::LoopedAlias; end",
+                    "include(\"readers.jl\")", "include(\"fixed.jl\")", "end")
+                put_rows(Int)
+                put("aliases.jl", "const ALIAS_RUNS = Ref(0)", "const Alias = Row")
+                put("looped.jl", "const LoopedAlias = Row")
+                put("readers.jl", "struct Checked; content::Any; Checked(row::Row) = new(row); end",
+                    "accepts(row::Alias) = :row", "accepts(holder::Holder) = :holder", "accepts(text::String) = :text")
+                put_fixed(lines::AbstractString...) = put("fixed.jl", "const Fixed = identity(Int)", "fixed(row::Fixed) = row",
+                    "const READABLE = Ref(true)", "const Guarded = guardedtype()",
+                    "guarded(row::(READABLE[] ? Guarded : error(\"unreadable\"))) = row", lines...)
+                put_fixed()
+                bystander_dir = joinpath(testdir, "Bystander$name", "src")
+                mkpath(bystander_dir)
+                write(joinpath(bystander_dir, "Bystander$name.jl"),
+                    "module Bystander$name\nrowtype() = Int\nconst Row = rowtype()\naccepts(row::Row) = row\nend\n")
+                sleep(mtimedelay)
+                package = Base.require(@__MODULE__, Symbol(name))
+                bystander = Base.require(@__MODULE__, Symbol("Bystander", name))
+                sleep(mtimedelay)
+                latest(name::Symbol) = @invokelatest getglobal(package, name)
+                pkgdata = Revise.pkgdatas[Base.PkgId(package)]
+                record(file::AbstractString) = pkgdata.fileinfos[findfirst(endswith(file), Revise.srcfiles(pkgdata))]
+                readers = record("readers.jl")
+                bystander_data = Revise.pkgdatas[Base.PkgId(bystander)]
+                Revise.try_parse_from_cache!(bystander_data, only(Revise.srcfiles(bystander_data)))
+                @test length(first(values(only(bystander_data.fileinfos).mod_exs_infos))) >= 3   # Its lines are loaded.
+                @test !readers.extracted[]   # The revision must read the old signatures before `Row` changes.
+                kept = latest(:ALIAS_RUNS)
+                latest(:READABLE)[] = false   # An unreadable signature matters only once `Guarded` changes.
+                for Row in (Float64, Int8)
+                    put_rows(Row)
+                    @yry()
+                    @test isempty(Revise.queue_errors)
+                    @test latest(:Alias) === Row
+                    @test latest(:ALIAS_RUNS) === kept   # The revision does not include the file again.
+                    # The parent file defines `Holder` after the line that includes `aliases.jl`.
+                    @test fieldtype(latest(:Holder), :row) === Row
+                    @test fieldtype(latest(:LoopedHolder), :row) === Row
+                    @test (@invokelatest latest(:Checked)(Row(1))).content === Row(1)
+                    @test_throws MethodError @invokelatest latest(:Checked)(1)
+                    @test length(@invokelatest methods(latest(:Checked))) == 1
+                    accepts = latest(:accepts)
+                    @test length(@invokelatest methods(accepts)) == 3
+                    @test (@invokelatest accepts(Row(1))) === :row
+                    @test (@invokelatest accepts(@invokelatest latest(:Holder)(Row(1)))) === :holder
+                end
+                # The edits cannot change these signatures.
+                definitions(info::Revise.FileInfo) = only(values(info.mod_exs_infos))
+                @test only(infos for (rex, infos) in definitions(record("fixed.jl")) if occursin("fixed(", string(rex.ex))) === nothing
+                @test all(isnothing, values(definitions(only(bystander_data.fileinfos))))
+                # This edit repairs the signature, but the old one is unknown, so its method stays.
+                put_rows(Int8; Guarded=Float64)
+                @yry()
+                @test latest(:READABLE)[]
+                @test (@invokelatest latest(:guarded)(1.0)) === 1.0
+                @test (@invokelatest latest(:guarded)(1)) === 1
+                stale = only(keys(Revise.queue_errors))
+                @test basename(last(stale)) == "fixed.jl"
+                Revise.retry()   # Only a restart removes the old method, so the error stays.
+                err, _ = Revise.queue_errors[stale]
+                @test err isa Revise.StaleMethodError
+                @test occursin("Restart Julia", sprint(showerror, err))
+                @test occursin("unreadable", sprint(showerror, err))
+                put_fixed("const Broken = error(\"broken\")")
+                @yry()
+                @test !(first(Revise.queue_errors[stale]) isa Revise.StaleMethodError)
+                put_fixed("const Broken = nothing")
+                @yry()
+                @test first(Revise.queue_errors[stale]) === err   # It returns once the other error is gone.
+                foreach(errors -> delete!(errors, stale), (Revise.stale_methods, Revise.queue_errors))   # For the next test sets.
+                revise()
+                @test isempty(Revise.queue_errors)
+            finally
+                rm_precompile(name)
+                rm_precompile("Bystander$name")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("files stay in include order")
         @testset "files stay in include order" begin
             # A constant in a file that an earlier revision included is recomputed before the

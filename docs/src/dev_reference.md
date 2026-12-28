@@ -35,6 +35,7 @@ Revise.included_files
 Revise.watched_manifests
 Revise.extensions_stale
 Revise.rewritten_caches
+Revise.stale_methods
 ```
 
 The following are specific to user callbacks (see [`Revise.add_callback`](@ref)) and
@@ -59,6 +60,7 @@ Revise.TaskThunk
 Revise.ReviseEvalException
 Revise.StaleCacheError
 Revise.SignatureExtractionError
+Revise.StaleMethodError
 MethodSummary
 ```
 
@@ -130,8 +132,10 @@ Revise.hold_cache!
 Revise.cache_snapshot_is_valid
 Revise.cached_source_is_current
 Revise.include_targets
+Revise.add_include_targets!
 Revise.maybe_add_includes_to_pkgdata!
 Revise.RevisionEntry
+Revise.UnreadableLines
 Revise.RevisionPass
 Revise.scan_include_order
 Revise.sort_inclusions!
@@ -149,6 +153,19 @@ revising a method Revise itself uses cannot disrupt its machinery mid-operation.
 
 ```@docs
 Revise.advance_world!
+```
+
+### Re-evaluating binding dependencies
+
+```@autodocs
+Modules = [Revise]
+Filter = item -> item isa Function && nameof(item) in (
+    :method_reads, :wrapped_definition, :type_header, :add_bound_names!,
+    :type_reads, :type_name, :add_constructor_argument_reads!, :add_constructor_reads!, :add_member_reads!,
+    :add_call_paths!, :assigns_function, :without_functions, :may_call, :in_base, :is_revisable, :runs_changed_code, :calls_changed,
+    :methods_at, :global_assignments, :add_file_assignments!, :runs_include, :load_dependent_sources!,
+    :extract_dependent_sigs!, :reeval_dependent_assignments!,
+)
 ```
 
 ### Caching the definition of methods

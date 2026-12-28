@@ -45,37 +45,30 @@ it's part of the same expression and Revise will re-evaluate the expression.
 Revise maintainers have no intention of ever "fixing" this limitation, as it would
 require adding enormous bloat to every session for very little actual benefit.
 
-#### Toplevel binding changes do not propagate
+#### Some top-level binding changes do not propagate
 
-While struct revision is supported, some forms of "binding revision" do not work.
-Specifically, Revise does not track *implicit* dependencies between top-level bindings.
-
-For example, while *explicit* `struct` revisions work,
+On Julia 1.12 and later, a type definition also follows the globals that its header, its field types
+and the signatures of its inner constructors name:
 
 ```julia
-struct MyVec{T}
-    v::Vector{T}     # changing this to AbstractVector{T} works
-end
-```
-
-an "alias" will not:
-
-```julia
-MyVecType{T} = Vector{T}  # changing this to AbstractVector{T} won't update MyVec
+const MyVecType{T} = Vector{T}  # changing this to AbstractVector{T} updates MyVec
 struct MyVec{T}
     v::MyVecType{T}
 end
 ```
 
-The same applies to `const` bindings and other global bindings
-that are referenced in type definitions.
+Revise then evaluates again the constants, types and method signatures that name `MyVec`.
+It reads the names and their order from the source, so it misses these definitions:
 
-Supporting this would require tracking implicit binding edges across all
-top-level code, which involves significant interpreter enhancements and may
-never happen. See the related case of [code that depends on data](@ref data)
-above.
+- a method or type that a loop over `@eval` or a macro writes;
+- a type whose field type comes from a function call, such as `v::storage(Int)`, after an edit of that function;
+- a definition that names an alias of a submodule in the same file. Revise reads the submodule after the
+  rest of the file. Put the submodule in its own file to avoid this limit;
+- a definition that names a constant of a file with two `include` lines, one in a function body and one
+  in a branch that does not run. Revise takes the position of the line outside the function.
 
-As a workaround, you can manually call [`revise`](@ref) to force re-evaluation of all definitions in `MyModule`, which will pick up the new bindings.
+As a workaround, call [`revise`](@ref) on the module. It evaluates all definitions of the module
+again and picks up the new bindings.
 
 #### A constant follows an edited function only along the calls that Julia recorded
 

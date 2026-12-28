@@ -501,17 +501,19 @@ include_targets(pkgdata::PkgData, file::AbstractString, mod_exs_infos::ModuleExp
 # `include_targets` as a vector in source order (module by module).
 function ordered_include_targets(pkgdata::PkgData, file::AbstractString, mod_exs_infos::ModuleExprsInfos)
     targets = Tuple{String,Module}[]
+    for (mod, exs_infos) in mod_exs_infos, rex in keys(exs_infos)
+        add_include_targets!(targets, pkgdata, file, mod, rex.ex)
+    end
+    return targets
+end
+
+"""Append the `(path, module)` inclusions in the expression `ex`, which `file` evaluates in `mod`."""
+function add_include_targets!(targets::AbstractVector{Tuple{String,Module}}, pkgdata::PkgData, file::AbstractString,
+                              mod::Module, @nospecialize(ex::Any))
     dir = splitdir(String(file)::String)[1]
-    incs = Tuple{String,Any}[]
-    for (mod, exs_infos) in mod_exs_infos
-        empty!(incs)
-        for rex in keys(exs_infos)
-            collect_includes!(incs, rex.ex)
-        end
-        for (inc, modarg) in incs
-            destmod = modarg === nothing ? mod : something(resolve_module_literal(mod, modarg), mod)
-            push!(targets, (relpath(joinpath(dir, inc), pkgdata), destmod))
-        end
+    for (inc, modarg) in collect_includes!(Tuple{String,Any}[], ex)
+        destmod = modarg === nothing ? mod : something(resolve_module_literal(mod, modarg), mod)
+        push!(targets, (relpath(joinpath(dir, inc), pkgdata), destmod))
     end
     return targets
 end
