@@ -3565,6 +3565,36 @@ end
         @test (@invokelatest mod.evalcopy2) == 1
     end
 
+    do_test("Return of a deleted method") && @testset "Return of a deleted method" begin
+        testdir = newtestdir()
+        dn = joinpath(testdir, "ReturnedMethod", "src")
+        mkpath(dn)
+        file = joinpath(dn, "ReturnedMethod.jl")
+        original = """
+            module ReturnedMethod
+            "The price."
+            price(x::Int) = x + 1
+            end
+            """
+        write(file, original)
+        sleep(mtimedelay)
+        @eval using ReturnedMethod
+        sleep(mtimedelay)
+        method = only(methods(ReturnedMethod.price))
+        write(file, "module ReturnedMethod\nshare(x::Int) = x\nend\n")
+        yry()
+        @test isempty(@invokelatest methods(ReturnedMethod.price))
+        # The failed lookup leaves `missing` in `CodeTracking.method_info`.
+        @test_logs (:warn, r"was not found") match_mode=:any whereis(method)
+        @test Revise.method_location(method) == (method.file, method.line)
+        write(file, original)
+        yry()
+        @test isempty(Revise.queue_errors)
+        @test @invokelatest(ReturnedMethod.price(1)) == 2
+        rm_precompile("ReturnedMethod")
+        pop!(LOAD_PATH)
+    end
+
     do_test("Method deletion specificity") && @testset "Method deletion specificity" begin
         ex1 = :(methspecificity(x::Int) = 1)
         ex2 = :(methspecificity(x::Integer) = 2)

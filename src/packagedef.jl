@@ -3554,7 +3554,7 @@ function update_stacktrace_lineno!(trace)
             # Why not just call `whereis`? Because that forces tracking. This is being
             # clever by recognizing that these entries exist only if there have been updates.
             updated = get(CodeTracking.method_info, MethodInfoKey(m), nothing)
-            if updated !== nothing
+            if updated isa Vector
                 lnn = updated[1][1]     # choose the first entry by default
                 lineoffset = lnn.line - m.line
                 t = StackTraces.StackFrame(t.func, lnn.file, t.line+lineoffset, t.linfo, t.from_c, t.inlined, t.pointer)
@@ -3574,7 +3574,7 @@ function method_location(method::Method)
     # Why not just call `whereis`? Because that forces tracking. This is being
     # clever by recognizing that these entries exist only if there have been updates.
     updated = get(CodeTracking.method_info, MethodInfoKey(method), nothing)
-    if updated !== nothing
+    if updated isa Vector
         lnn = updated[1][1]
         return lnn.file, lnn.line
     end

@@ -848,6 +848,11 @@ end
 
 function add_signature!(exinfo::ExInfo, mt_sig::MethodInfoKey, ln::LineNumberNode)
     locdefs = CodeTracking.invoked_get!(Vector{Tuple{LineNumberNode,Expr}}, CodeTracking.method_info, mt_sig)
+    if ismissing(locdefs)
+        # An earlier lookup of this method failed (`get_def`), and now its definition is back.
+        locdefs = Tuple{LineNumberNode,Expr}[]
+        CodeTracking.invoked_setindex!(CodeTracking.method_info, locdefs, mt_sig)
+    end
     newdef = unwrap(exinfo.exprstack[end])
     if newdef !== nothing
         if !any(locdef->locdef[1] == ln && isequal(RelocatableExpr(locdef[2]), RelocatableExpr(newdef)), locdefs)
