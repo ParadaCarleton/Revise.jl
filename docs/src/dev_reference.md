@@ -131,6 +131,7 @@ Revise.extract_package_sigs_before_revision!
 Revise.hold_cache!
 Revise.cache_snapshot_is_valid
 Revise.cached_source_is_current
+Revise.loaded_source
 Revise.include_targets
 Revise.add_include_targets!
 Revise.maybe_add_includes_to_pkgdata!
@@ -162,9 +163,11 @@ Modules = [Revise]
 Filter = item -> item isa Function && nameof(item) in (
     :method_reads, :wrapped_definition, :type_header, :add_bound_names!,
     :type_reads, :type_name, :add_constructor_argument_reads!, :add_constructor_reads!, :add_member_reads!,
+    :add_inner_signature_reads!, :add_anonymous_reads!,
     :add_call_paths!, :assigns_function, :without_functions, :may_call, :in_base, :is_revisable, :runs_changed_code, :calls_changed,
     :methods_at, :global_assignments, :add_file_assignments!, :runs_include, :load_dependent_sources!,
-    :extract_dependent_sigs!, :reeval_dependent_assignments!,
+    :extract_dependent_sigs!, :edited_lines, :any_import_binding, :origin_value, :add_bindings_from_edit!,
+    :imports_stay_bound, :rebinds_globals, :read_old_signatures!, :reeval_dependent_assignments!,
 )
 ```
 

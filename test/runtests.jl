@@ -1284,6 +1284,17 @@ end
 
     do_test("Retract import shared across files") && isdefined(Base, :delete_binding) &&
             @testset "Retract import shared across files" begin
+        if Revise.__bpart__[]
+            sigs_module = Module(:SigsImportRetention)
+            Core.eval(sigs_module, :(__revise_mode__ = :sigs))
+            Core.eval(sigs_module, :(Width = Int8))
+            assignment = Revise.RelocatableExpr(:(Width = Int8))
+            old_import = Revise.RelocatableExpr(:(using .Provider: Width))
+            old_lines = Revise.ModuleExprsInfos(sigs_module => Revise.ExprsInfos(assignment => nothing, old_import => nothing))
+            new_lines = Revise.ModuleExprsInfos(sigs_module => Revise.ExprsInfos(assignment => nothing))
+            pkgdata = Revise.PkgData(Base.PkgId(sigs_module), nothing)
+            @test Revise.rebinds_globals(Revise.edited_lines([(pkgdata, "src/imports.jl", 1, new_lines, old_lines, true)]))
+        end
         # An import dropped from one file stays bound while another file still has it.
         testdir = newtestdir()
         dn = joinpath(testdir, "SharedImport", "src")
@@ -1317,12 +1328,15 @@ end
         @test isempty(Revise.queue_errors)
         @test SharedImport.useb() == 1
         @test !Revise.fileinfo(pkgdata, joinpath("src", "b.jl")).parsed[]
-        write(joinpath(dn, "c.jl"), "using .Sub: bar\nusec() = bar()\n")
+        write(joinpath(dn, "c.jl"), "usec() = bar()\n")
         @yry()
         @test isempty(Revise.queue_errors)
         @test SharedImport.usea() == 1
         @test SharedImport.useb() == 1
-        @test !Revise.fileinfo(pkgdata, joinpath("src", "b.jl")).parsed[]  # a.jl keeps `foo`
+        @test SharedImport.usec() == 2
+        @test !Revise.fileinfo(pkgdata, joinpath("src", "b.jl")).parsed[]  # a.jl keeps both names
+        write(joinpath(dn, "c.jl"), "using .Sub: bar\nusec() = bar()\n")
+        @yry()
         # Drop the import from a revised file
         write(joinpath(dn, "a.jl"), "usea() = 0\n")
         @yry()
@@ -4800,6 +4814,152 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("constants in unparsed files follow a moved import")
+        path = [:unused, :Base, :identity]
+        @test Revise.origin_value(Base.get_world_counter(), @__MODULE__, @view(path[2:end])) === Base.identity
+        @testset "constants in unparsed files follow a moved import ($name)" for (name, before, after, initializer) in (
+                ("listed name", "using .Old: size_type", "using .New: size_type", "size_type()"),
+                ("listed name in place of an exported one", "using .Old", "using .Old\nusing .New: size_type", "size_type()"),
+                ("renamed", "using .Old: size_type", "using .New: other_type as size_type", "size_type()"),
+                ("exported name after a listed one", "using .New\nusing .Old: size_type", "using .New", "size_type()"),
+                ("type name", "using .Old: Width", "using .New: Width", "Width"),
+                ("direct signature", "using .Old: Width", "using .New: Width", nothing),
+                ("package name shadowed locally", "using .Old", "using .Old\nusing Dates: Day as Width", "Width === Int8 ? Int8 : Int16"),
+                ("duplicate destination", "using .Old", "using .Old\nimport .New.Width, .Old.Width", "Width"),
+                ("same binding", "using .Old", "using .Old\nusing .Old: Width", "Width"),
+                ("new wildcard import", "", "using .New", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
+                ("new name", "", "using .New: Width", "isdefined(@__MODULE__, :Width) ? Width : Int8"),
+                ("removed name", "using .Old: Width", "", "isdefined(@__MODULE__, :Width) ? Width : Int16"))
+            testdir = newtestdir()
+            package = "MovedImport" * string(hash(name); base=62)
+            try
+                dn = joinpath(testdir, package, "src")
+                mkpath(dn)
+                write(joinpath(dn, "$package.jl"), """
+                    module $package
+                    module Old
+                    export size_type, Width
+                    size_type() = Int8
+                    const Width = Int8
+                    const Day = Width
+                    end
+                    module New
+                    export size_type, Width
+                    size_type() = Int16
+                    other_type() = Int16
+                    const Width = Int16
+                    end
+                    const Dates = Old
+                    include("imports.jl")
+                    include("readers.jl")
+                    end
+                    """)
+                write(joinpath(dn, "imports.jl"), before * "\n")
+                reader = initializer === nothing ? "reads(::Width) = :reads\n" : "const Size = $initializer\nreads(::Size) = :reads\n"
+                write(joinpath(dn, "readers.jl"), reader)
+                sleep(mtimedelay)
+                mod = @eval (using $(Symbol(package)); $(Symbol(package)))
+                sleep(mtimedelay)
+                pkgdata = Revise.pkgdatas[Base.PkgId(mod)]
+                readers_file = joinpath("src", "readers.jl")
+                @test !Revise.fileinfo(pkgdata, readers_file).parsed[]
+                @test @invokelatest(mod.reads(Int8(1))) === :reads
+                write(joinpath(dn, "imports.jl"), after * "\n")
+                @yry()
+                @test isempty(Revise.queue_errors)
+                loads_readers = name != "same binding"
+                @test Revise.fileinfo(pkgdata, readers_file).parsed[] === loads_readers
+                expected_type = loads_readers ? Int16 : Int8
+                if initializer !== nothing
+                    @test @invokelatest(getglobal(mod, :Size)) === expected_type
+                end
+                @test @invokelatest(mod.reads(expected_type(1))) === :reads
+                @test only(@invokelatest(methods(mod.reads))).sig.parameters[2] === expected_type
+            finally
+                rm_precompile(package)
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("inner functions that name a redefined struct through an alias")
+        @testset "inner functions that name a redefined struct through an alias" begin
+            testdir = newtestdir()
+            try
+                dn = joinpath(testdir, "InnerAlias", "src")
+                mkpath(dn)
+                fn = joinpath(dn, "InnerAlias.jl")
+                src = """
+                    module InnerAlias
+                    struct Seat{T}; score::T; end
+                    const Alias{T} = Seat{T}
+                    first_score(seats) = first(seats).score
+                    in_do_block(one::T, seats) where {T} = map(seats) do seat::Alias{T}
+                        seat.score
+                    end
+                    in_arrow(seats) = map(seat::Alias -> seat.score, seats)
+                    in_tuple(seats) = map((seat::Alias, _::Int) -> seat.score, seats, eachindex(seats))
+                    in_function(seats) = map(function (seat::Alias); seat.score; end, seats)
+                    in_bound(seats) = map(function (seat::S,) where {S<:Alias}; seat.score; end, seats)
+                    scoped_anon() = map(function (item::Alias,) where {Alias<:Integer}; item; end, [1])
+                    function scoped_named()
+                        Alias(item::Integer) = item
+                        return Alias(1)
+                    end
+                    function in_named(seats)
+                        read(seat::Alias) = seat.score
+                        return map(read, seats)
+                    end
+                    in_nested(seats) = map(_ -> map(seat::Alias -> seat.score, seats)[1], seats)
+                    in_interpolation(seats) = :(result = \$(map(seat::Alias -> seat.score, seats)))
+                    inert_quote() = :(seat::Alias -> seat.score)
+                    struct Reader
+                        read::Function
+                        Reader() = new((seat::Alias) -> seat.score)
+                    end
+                    struct DefaultReader
+                        read::Function
+                        DefaultReader(read = (seat::Alias) -> seat.score) = new(read)
+                    end
+                    make(score) = [Seat(score)]
+                    end
+                    """
+                readers = (:in_arrow, :in_tuple, :in_function, :in_bound, :in_named, :in_nested)
+                function check_scores()
+                    seats = @invokelatest InnerAlias.make(2.0)
+                    for reader in readers
+                        method = @invokelatest getglobal(InnerAlias, reader)
+                        @test @invokelatest(method(seats)) == [2.0]
+                    end
+                    @test @invokelatest(InnerAlias.in_do_block(1.0, seats)) == [2.0]
+                    interpolated = @invokelatest InnerAlias.in_interpolation(seats)
+                    @test interpolated.args == [:result, [2.0]]
+                    reader = @invokelatest InnerAlias.Reader()
+                    default_reader = @invokelatest InnerAlias.DefaultReader()
+                    @test @invokelatest(reader.read(only(seats))) == 2.0
+                    @test @invokelatest(default_reader.read(only(seats))) == 2.0
+                end
+                write(fn, src)
+                sleep(mtimedelay)
+                @eval using InnerAlias
+                sleep(mtimedelay)
+                check_scores()
+                original_scoped = (; anon=only(methods(InnerAlias.scoped_anon)), named=only(methods(InnerAlias.scoped_named)))
+                original_quoted = only(methods(InnerAlias.inert_quote))
+                write(fn, replace(src, "score::T; end" => "score::T; rank::Int; end", "[Seat(score)]" => "[Seat(score, 1)]"))
+                @yry()
+                @test isempty(Revise.queue_errors)
+                check_scores()
+                @test only(methods(InnerAlias.scoped_anon)) === original_scoped.anon
+                @test only(methods(InnerAlias.scoped_named)) === original_scoped.named
+                @test only(methods(InnerAlias.inert_quote)) === original_quoted
+            finally
+                rm_precompile("InnerAlias")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("types follow the aliases that they read")
         @testset "types follow the aliases that they read" begin
             @test isempty(Revise.type_reads(:(struct Scoped{Row}; row::Row; end), @__MODULE__, nothing))
@@ -6556,6 +6716,113 @@ end
                 pop!(LOAD_PATH)
             end
         end
+    end
+
+    do_test("Struct field through an alias of a named tuple") && Revise.__bpart__[] &&
+            @testset "Struct field through an alias of a named tuple" begin
+        testdir = newtestdir()
+        srcdir = mkpath(joinpath(testdir, "TupleAlias", "src"))
+        write(joinpath(srcdir, "TupleAlias.jl"), "module TupleAlias\ninclude(\"parameters.jl\")\ninclude(\"points.jl\")\nend\n")
+        original = "struct Parameters{T}\n    cost::T\nend\nstart() = Parameters(1.0)\n"
+        changed = "struct Parameters{T}\n    cost::T\n    rent::T\nend\nstart() = Parameters(1.0, 2.0)\n"
+        write(joinpath(srcdir, "parameters.jl"), original)
+        write(joinpath(srcdir, "points.jl"), """
+            const Reading{T} = @NamedTuple{parameters::Parameters{T}, weight::T}
+            struct ReadPoints{P<:Real}
+                points::Vector{P}
+                readings::Matrix{Reading{Float64}}
+                ReadPoints(points::AbstractVector{P}) where {P<:Real} = new{P}(points, fill((; parameters=start(), weight=1.0), 1, 1))
+            end
+            struct Fit
+                points::ReadPoints{Float64}
+            end
+            fit() = Fit(ReadPoints([1.0]))
+
+            struct Race{T<:Real}
+                parameters::Parameters{T}
+            end
+            const Slopes = @NamedTuple{race::Race{Float64}, stayed::BitVector}
+            struct Roots{T<:Real}
+                center::T
+                slopes::Union{Nothing,Slopes}
+            end
+            roots() = Roots(1.0, (; race=Race(start()), stayed=trues(2)))
+            """)
+        sleep(mtimedelay)
+        @eval using TupleAlias
+        @latestworld
+        @test fieldnames(typeof(TupleAlias.fit().points.readings[1].parameters)) == (:cost,)
+        for (source, fields) in ((changed, (:cost, :rent)), (original, (:cost,)), (changed, (:cost, :rent)))
+            sleep(mtimedelay)
+            write(joinpath(srcdir, "parameters.jl"), source)
+            @yry()
+            @test isempty(Revise.queue_errors)
+            @test fieldnames(typeof(TupleAlias.fit().points.readings[1].parameters)) == fields
+            @test fieldnames(typeof(TupleAlias.roots().slopes.race.parameters)) == fields
+        end
+
+        rm_precompile("TupleAlias")
+        pop!(LOAD_PATH)
+    end
+
+    do_test("Dependent package outside its cache") && Revise.__bpart__[] && @testset "Dependent package outside its cache" begin
+        testdir = newtestdir()
+        write_source(name::AbstractString, body::AbstractString) =
+            write(joinpath(mkpath(joinpath(testdir, name, "src")), "$name.jl"), "module $name\n$body\nend\n")
+        origin(field, width, answer) = "struct Layout\n    x::$field\nend\nconst Width = $width\nanswer() = $answer"
+        write_source("AliasOrigin", origin(Int, Int, 1))
+        for user in ("AliasUser", "EditedUser")
+            write_source(user, "using AliasOrigin\naccepts(::AliasOrigin.Width) = :width\naccepts(::AliasOrigin.Layout) = :layout")
+        end
+        sleep(mtimedelay)
+        @eval using AliasUser, AliasOrigin
+        @latestworld
+        """
+        Record a source path for `user` that its cache does not hold, and return its `PkgData`.
+        Julia finds a cached source by its path, which depends on `DEPOT_PATH`.
+        """
+        function lose_cached_source!(user::Module)
+            pkgdata = Revise.pkgdatas[Base.PkgId(user)]
+            recorded = only(pkgdata.fileinfos)
+            pkgdata.fileinfos[1] = Revise.FileInfo(recorded.mod_exs_infos, recorded.cachefile, "/another/depot/$user.jl"; recorded.cachesrcid)
+            return pkgdata
+        end
+        lose_cached_source!(AliasUser)
+        for (field, width, answer) in ((Int, Float64, 2), (Float64, Float64, 3))
+            sleep(mtimedelay)
+            write_source("AliasOrigin", origin(field, width, answer))
+            @yry()
+            @test isempty(Revise.queue_errors) && isempty(Revise.rewritten_caches)
+            @test AliasOrigin.answer() == answer
+            @test AliasUser.accepts(1.0) === :width
+            @test_throws MethodError AliasUser.accepts(1)
+            @test AliasUser.accepts(AliasOrigin.Layout(1)) === :layout
+        end
+
+        # Another edit changed the file too, so nothing holds the source that the session loaded. The other edits still apply.
+        @eval using EditedUser
+        @latestworld
+        pkgdata = lose_cached_source!(EditedUser)
+        signatures() = Set(method.sig for method in methods(EditedUser.accepts))
+        loaded = signatures()
+        sleep(mtimedelay)
+        both = [joinpath(testdir, name, "src", "$name.jl") for name in ("AliasOrigin", "EditedUser")]
+        write_source("EditedUser", "using AliasOrigin\naccepts(::AliasOrigin.Width) = :edited")
+        write_source("AliasOrigin", origin(Float64, Int, 4))
+        @test_logs (:warn, r"source it held for one or more edited files is gone") match_mode=:any yry(; files=both)
+        @latestworld
+        @test AliasOrigin.answer() == 4
+        @test AliasUser.accepts(1) === :width
+        @test signatures() == loaded
+        err, _ = Revise.queue_errors[(pkgdata, only(Revise.srcfiles(pkgdata)))]
+        @test err isa Revise.StaleCacheError
+
+        delete!(Revise.rewritten_caches, Base.PkgId(EditedUser))
+        empty!(Revise.queue_errors)
+        rm_precompile("EditedUser")
+        rm_precompile("AliasUser")
+        rm_precompile("AliasOrigin")
+        pop!(LOAD_PATH)
     end
 
     do_test("Rewritten precompile cache") && @testset "Rewritten precompile cache" begin

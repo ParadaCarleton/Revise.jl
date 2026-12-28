@@ -842,11 +842,7 @@ end
             isempty(removed) && continue
             # Preserve bindings from unchanged statements.
             kept, reestablished = Set{Symbol}(), Set{Symbol}()
-            for rex in keys(exs_infos_new)
-                names = haskey(exs_infos_old, rex) ? kept : reestablished
-                add_imported_names!(names, rex.ex)
-                retract_assigns && add_assigned_names!(names, rex.ex)
-            end
+            add_bindings_from_edit!(kept, reestablished, exs_infos_old, exs_infos_new, retract_assigns)
             # Other files may bind the same names, e.g. each with its own `using Pkg: foo`.
             # Skip the scan when this file rebinds them all, e.g. `const N = 1` -> `const N = 2`.
             all(n -> n in kept || n in reestablished, removed) ||
@@ -869,12 +865,24 @@ end
         return nothing
     end
 
+    """Collect bindings from unchanged and added lines in separate sets."""
+    function add_bindings_from_edit!(kept::AbstractSet{Symbol}, reestablished::AbstractSet{Symbol},
+            old_lines::ExprsInfos, new_lines::ExprsInfos, retract_assigns::Bool)
+        unchanged = old_lines === new_lines
+        for rex in keys(new_lines)
+            names = unchanged || haskey(old_lines, rex) ? kept : reestablished
+            add_imported_names!(names, rex.ex)
+            retract_assigns && add_assigned_names!(names, rex.ex)
+        end
+        return nothing
+    end
+
     # Add the names that `pkgdata`'s other inclusions bind in `mod`, stopping once all of
     # `removed` is kept. Files with a pending retraction in `batch` still store their old
     # expressions; diff those against the new.
     function add_names_bound_elsewhere!(
-            kept::Set{Symbol}, reestablished::Set{Symbol}, removed::Set{Symbol}, pkgdata::PkgData,
-            idx::Int, mod::Module, batch::Vector{Retraction}, retract_assigns::Bool,
+            kept::AbstractSet{Symbol}, reestablished::AbstractSet{Symbol}, removed::AbstractSet{Symbol}, pkgdata::PkgData,
+            idx::Int, mod::Module, batch::AbstractVector{Retraction}, retract_assigns::Bool,
         )
         current = Dict{Tuple{String,Int},ModuleExprsInfos}()
         for r in batch
@@ -890,48 +898,47 @@ end
             end
             exs_infos_old = get(fileinfo(pkgdata, j).mod_exs_infos, mod, empty_exs_infos)
             exs_infos_new = get(mod_exs_infos_new, mod, empty_exs_infos)
-            unchanged = exs_infos_new === exs_infos_old
-            for rex in keys(exs_infos_new)
-                names = (unchanged || haskey(exs_infos_old, rex)) ? kept : reestablished
-                add_imported_names!(names, rex.ex)
-                retract_assigns && add_assigned_names!(names, rex.ex)
-            end
+            add_bindings_from_edit!(kept, reestablished, exs_infos_old, exs_infos_new, retract_assigns)
             all(in(kept), removed) && break
         end
         return nothing
     end
 
     # Collect names explicitly bound by `import` and `using` statements.
-    function add_imported_names!(names::Set{Symbol}, @nospecialize(ex))
+    function add_imported_names!(names::AbstractSet{Symbol}, @nospecialize(ex::Any))
         isa(ex, Expr) || return names
-        if ex.head === :import || ex.head === :using
-            for a in ex.args
-                if isexpr(a, :(:))
-                    aargs = (a::Expr).args
-                    for i in 2:length(aargs)
-                        add_import_binding!(names, aargs[i])
-                    end
-                elseif ex.head === :import
-                    add_import_binding!(names, a)
-                end
-            end
-        elseif ex.head === :block || ex.head === :toplevel
+        if ex.head === :block || ex.head === :toplevel
             for a in ex.args
                 add_imported_names!(names, a)
+            end
+        else
+            any_import_binding(ex) do name, _prefix, _path
+                push!(names, name)
+                return false
             end
         end
         return names
     end
 
-    function add_import_binding!(names::Set{Symbol}, @nospecialize(a))
-        if isexpr(a, :as)
-            b = (a::Expr).args[2]
-            b isa Symbol && push!(names, b)
-        elseif isexpr(a, :.)
-            b = last((a::Expr).args)
-            b isa Symbol && push!(names, b)
+    """
+    Call `check` for each explicit import, in source order, and stop at the first true result.
+    Supply the destination name, the path before the colon, and the member path.
+    """
+    function any_import_binding(check::F, statement::Expr)::Bool where {F}
+        isexpr(statement, (:using, :import)) || return false
+        for argument in statement.args
+            listed = isexpr(argument, :(:))
+            listed || statement.head === :import || continue
+            prefix = listed ? argument.args[1].args : ()
+            for member in (listed ? @view(argument.args[2:end]) : (argument,))
+                renamed = isexpr(member, :as)
+                path = renamed ? member.args[1] : member
+                isexpr(path, :.) && !isempty(path.args) || continue
+                name = renamed ? member.args[2] : last(path.args)
+                name isa Symbol && check(name, prefix, path.args) && return true
+            end
         end
-        return names
+        return false
     end
 
     # Collect top-level assignment targets without descending into local scopes.
@@ -2105,6 +2112,7 @@ Base.@kwdef mutable struct RevisionPass
     const predictions::TypePredictions
     const throw::Bool
     const unreadable::UnreadableLines = UnreadableLines()
+    const imports_changed::Bool = false
     const reincluded::IdSet{PkgData} = IdSet{PkgData}()
     const replayed::IdSet{ReplayedExpression} = IdSet{ReplayedExpression}()
     round::Int = 0
@@ -2146,7 +2154,7 @@ end
     end
 
     """
-    Return the global paths read by the method signature in `ex`.
+    Return the global paths read by the method signature in `ex` and by the signatures of the functions in its body.
     Return `nothing` when `ex` has no method signature or a macro call recorded no methods.
     """
     function method_reads(ex::Expr, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
@@ -2157,7 +2165,50 @@ end
         uex = wrapped_definition(uex)
         isa(uex, Expr) && uex.head in (:function, :(=)) && !isempty(uex.args) || return nothing
         is_method_signature(uex.args[1]) || return nothing
-        return collect(add_global_reads!(Set{Vector{Symbol}}(), uex.args[1]))
+        reads = add_global_reads!(Set{Vector{Symbol}}(), uex.args[1])
+        foreach(argument -> add_inner_signature_reads!(reads, argument), @view uex.args[2:end])
+        return collect(reads)
+    end
+
+    """
+    Add the global paths in the signatures of the functions that `ex` defines, such as closures and `do` blocks.
+    Lowering fixes these signatures when it evaluates the method that holds them.
+    Follow interpolations out of quoted code before reading their signatures.
+    """
+    function add_inner_signature_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any), quote_depth::Integer=0)
+        ex isa Expr || return reads
+        if iszero(quote_depth)
+            if ex.head in (:->, :function, :(=)) && is_method_signature(ex.args[1])
+                add_constructor_reads!(reads, ex.args[1])
+            elseif ex.head in (:->, :function)
+                add_anonymous_reads!(reads, ex.args[1])
+            end
+        end
+        child_depth = quote_depth + (ex.head === :quote) - (quote_depth > 0 && ex.head === :($))
+        foreach(argument -> add_inner_signature_reads!(reads, argument, child_depth), ex.args)
+        return reads
+    end
+
+    """Add the type reads of an anonymous function's arguments and `where` bounds."""
+    function add_anonymous_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(signature::Any))
+        has_bounds = isexpr(signature, :where)
+        scoped_reads = has_bounds ? Set{Vector{Symbol}}() : reads
+        locals = has_bounds ? Set{Symbol}() : nothing
+        while isexpr(signature, :where)
+            for bound in @view signature.args[2:end]
+                name = type_name(bound)
+                name isa Symbol && push!(locals, name)
+                add_global_reads!(scoped_reads, bound)
+            end
+            signature = signature.args[1]
+        end
+        if isexpr(signature, (:tuple, :block))
+            foreach(argument -> add_constructor_argument_reads!(scoped_reads, argument), signature.args)
+        else
+            add_constructor_argument_reads!(scoped_reads, signature)
+        end
+        locals === nothing || union!(reads, (path for path in scoped_reads if first(path) ∉ locals))
+        return reads
     end
 
     """Return the definition in the last argument of wrappers such as `@inline` and `@kwdef`."""
@@ -2183,7 +2234,7 @@ end
 
     """
     Return the global paths that fix the type defined in `ex`.
-    These are the paths in its header, its field types and the signatures of its inner constructors.
+    Include paths in its header, field types, inner constructor signatures, and callbacks defined by those constructors.
     Return `nothing` when `ex` defines no type or a macro call recorded no such type.
     """
     function type_reads(ex::Expr, mod::Module, definitions::Union{Nothing,AbstractVector{<:Union{SigInfo,TypeInfo}}})
@@ -2246,7 +2297,8 @@ end
             end
             signature = signature.args[1]::Expr
         end
-        add_global_reads!(scoped_reads, signature.args[1])
+        callee = signature.args[1]
+        callee isa Expr && add_global_reads!(scoped_reads, callee)
         for argument in @view signature.args[2:end]
             add_constructor_argument_reads!(scoped_reads, argument)
         end
@@ -2254,13 +2306,14 @@ end
         return nothing
     end
 
-    """Add the global paths in the field types and constructor signatures of a struct's body."""
+    """Add the global paths in field types, constructor signatures, and constructor callback signatures."""
     function add_member_reads!(reads::AbstractSet{Vector{Symbol}}, @nospecialize(member::Any))
         isa(member, Expr) || return reads
         if member.head === :(::)
             add_global_reads!(reads, member.args[end])
         elseif member.head in (:function, :(=)) && is_method_signature(member.args[1])
             add_constructor_reads!(reads, member.args[1])
+            foreach(argument -> add_inner_signature_reads!(reads, argument), member.args)
         elseif member.head === :(=)   # a field with a default value
             add_member_reads!(reads, member.args[1])
         elseif member.head in (:block, :const, :macrocall)
@@ -2339,7 +2392,7 @@ end
     end
 
     # The value of the global `path` in `mod` at `world`, or `UnboundGlobal()`.
-    function global_path_value(world::UInt, mod::Module, path::Vector{Symbol})
+    function global_path_value(world::UInt, mod::Module, path::AbstractVector{Symbol})
         value = mod
         for name in path
             isa(value, Module) && Base.invoke_in_world(world, isdefinedglobal, value, name) || return UnboundGlobal()
@@ -2493,6 +2546,95 @@ end
     end
 
     """
+    Return the added and removed lines of each edited file.
+    Each entry identifies the module, the direction of the edit and the file's old and new source.
+    """
+    function edited_lines(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
+        edits = @NamedTuple{mod::Module, rex::RelocatableExpr, added::Bool, file::Retraction}[]
+        for (pkgdata, name, idx, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
+            mod_exs_infos_new isa ModuleExprsInfos || continue
+            file = Retraction(pkgdata, name, idx, mod_exs_infos_old, mod_exs_infos_new)
+            for (lines, others, added) in ((mod_exs_infos_old, mod_exs_infos_new, false), (mod_exs_infos_new, mod_exs_infos_old, true))
+                for (mod, exs_infos) in lines, rex in keys(exs_infos)
+                    haskey(get(others, mod, empty_exs_infos), rex) || push!(edits, (; mod, rex, added, file))
+                end
+            end
+        end
+        return edits
+    end
+
+    """
+    Return the value of an import origin that can be resolved without loading a package.
+    Return `UnboundGlobal()` if the origin cannot be resolved.
+    """
+    function origin_value(world::UInt, mod::Module, origin::AbstractVector{Symbol})
+        if first(origin) !== :.
+            name = first(origin)
+            root = name === :Base ? Base : name === :Core ? Core : Base.moduleroot(mod)
+            nameof(root) === name || return UnboundGlobal()
+            return global_path_value(world, root, @view(origin[2:end]))
+        end
+        dots = something(findfirst(!=(:.), origin), length(origin) + 1) - 1
+        root = mod
+        for _ in 2:dots
+            root = parentmodule(root)
+        end
+        return global_path_value(world, root, @view(origin[dots+1:end]))
+    end
+
+    """Return whether unchanged lines of the package still bind all `removed` names in `mod`."""
+    function imports_stay_bound(removed::AbstractSet{Symbol}, mod::Module, file::Retraction, edited_files::AbstractVector{Retraction})::Bool
+        kept, reestablished = Set{Symbol}(), Set{Symbol}()
+        retract_assigns = revise_mode(mod, default_revise_mode(file.pkgdata)) in (:eval, :evalassign)
+        old_lines = get(file.mod_exs_infos_old, mod, empty_exs_infos)
+        new_lines = get(file.mod_exs_infos_new, mod, empty_exs_infos)
+        add_bindings_from_edit!(kept, reestablished, old_lines, new_lines, retract_assigns)
+        issubset(removed, kept) && return true
+        add_names_bound_elsewhere!(kept, reestablished, removed, file.pkgdata, file.idx, mod, edited_files, retract_assigns)
+        return issubset(removed, kept)
+    end
+
+    """
+    Return whether the edited lines can change a global that other lines read.
+    An added import cannot if its name already has the value at the import's origin.
+    A removed import cannot if its name is unbound, another line binds it or the fallback export has the same value.
+    """
+    function rebinds_globals(edits::AbstractVector{<:NamedTuple})::Bool
+        world = Base.get_world_counter()
+        added_names = Set{Tuple{Module,Symbol}}()
+        for (; mod, rex, added) in edits
+            statement = unwrap(rex.ex)
+            isexpr(statement, :import) ||
+                (isexpr(statement, :using) && all(arg -> isexpr(arg, :(:)), statement.args)) || return true
+            added || continue
+            changes_binding = any_import_binding(statement) do name, prefix, path
+                current = global_path_value(world, mod, [name])
+                origin = Symbol[prefix...; path...]
+                push!(added_names, (mod, name))
+                return current isa UnboundGlobal || origin_value(world, mod, origin) !== current
+            end
+            changes_binding && return true
+        end
+        candidates = Dict{Tuple{Retraction,Module},Set{Symbol}}()
+        for (; mod, rex, added, file) in edits
+            added && continue
+            any_import_binding(unwrap(rex.ex)) do name, _prefix, _path
+                current = global_path_value(world, mod, [name])
+                (current isa UnboundGlobal || (mod, name) in added_names) && return false
+                exporter = implicit_export_source(mod, name)
+                exporter !== nothing && global_path_value(world, exporter, [name]) === current && return false
+                push!(get!(Set{Symbol}, candidates, (file, mod)), name)
+                return false
+            end
+        end
+        isempty(candidates) && return false
+        edited_files = unique(edit.file for edit in edits)
+        return any(candidates) do ((file, mod), removed)
+            !imports_stay_bound(removed, mod, file, edited_files)
+        end
+    end
+
+    """
     Load the lines of the edited packages and of the packages that use them. Return these packages in load order.
     A package that nobody has edited can hold its source in its precompile cache alone.
     """
@@ -2516,28 +2658,29 @@ end
     Extract the signature of each type and method that reads a global which the revision can change.
     These globals are the ones that an edited line binds, the constants that a function from outside
     `Base` computes, and the globals that read one of them.
-    `packages` holds the edited packages and the packages that use them.
+    `packages` holds the edited packages and the packages that use them. `edits` holds the edited lines.
     Extraction reads the current value of a global. So the old signatures, which the revision
     deletes, are lost once the global changes.
     Return the lines that Revise could not read. They matter only if the revision then changes one of their globals.
     """
-    function extract_dependent_sigs!(packages::AbstractVector{PkgData},
-            parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})::UnreadableLines
+    function extract_dependent_sigs!(packages::AbstractVector{PkgData}, edits::AbstractVector{<:NamedTuple})::UnreadableLines
         unreadable = UnreadableLines()
         rebound = Set{Symbol}()
-        edited = false
-        for (_, _, _, mod_exs_infos_new, mod_exs_infos_old, _) in parsed
-            mod_exs_infos_new isa ModuleExprsInfos || continue
-            for (lines, others) in ((mod_exs_infos_old, mod_exs_infos_new), (mod_exs_infos_new, mod_exs_infos_old))
-                for (mod, exs_infos) in lines, rex in keys(exs_infos)
-                    haskey(get(others, mod, empty_exs_infos), rex) && continue
-                    edited = true
-                    add_bound_names!(rebound, rex.ex)
+        world = Base.get_world_counter()
+        for edit in edits
+            add_bound_names!(rebound, edit.rex.ex)
+            statement = unwrap(edit.rex.ex)
+            add_imported_names!(rebound, statement)
+            edit.added && isexpr(statement, :using) || continue
+            for argument in statement.args
+                isexpr(argument, :.) || continue
+                source = origin_value(world, edit.mod, Symbol[argument.args...])
+                source isa Module || continue
+                for name in names(source)
+                    Base.isexported(source, name) && push!(rebound, name)
                 end
             end
         end
-        edited || return unreadable
-        world = Base.get_world_counter()
         for (; mod, exs_infos, rex, file, reads, call_paths, defines_type_or_method) in global_assignments(packages)
             # An edited function can change each constant that it computes, also through other functions.
             function can_change(path::AbstractVector{Symbol})
@@ -2563,6 +2706,18 @@ end
     end
 
     """
+    Read the old signatures that the edited globals fix, before those globals change.
+    Return unreadable lines and whether an import edit can change a binding.
+    """
+    function read_old_signatures!(parsed::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}})
+        edits = edited_lines(parsed)
+        rebinds_globals(edits) || return (; unreadable=UnreadableLines(), imports_changed=false)
+        imports_changed = any(edit -> isexpr(unwrap(edit.rex.ex), (:import, :using)), edits)
+        unreadable = extract_dependent_sigs!(load_dependent_sources!(parsed), edits)
+        return (; unreadable, imports_changed)
+    end
+
+    """
     Reevaluate tracked assignments, type definitions and method definitions in load order when a dependency changes.
     Compare current bindings with their values at `world`, before the revision.
     For a function that an assignment calls or passes on, also compare the code that it runs.
@@ -2578,8 +2733,8 @@ end
         pass !== nothing && pass.interrupt && return revision_errors
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
         Base.get_world_counter() == world && return revision_errors
-        # Only a redefined type or an evaluated assignment changes a global that a type or a method signature reads.
-        rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
+        rebound = !isempty(handled_types) || (pass !== nothing && pass.imports_changed) ||
+            any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
         checks = Dict{CallWorlds,Bool}()
         function report!(pkgdata::PkgData, file::AbstractString, err::Exception, @nospecialize(bt::Any))
@@ -2642,8 +2797,8 @@ end
         return revision_errors
     end
 else
-    extract_dependent_sigs!(::AbstractVector{PkgData}, ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = UnreadableLines()
-    load_dependent_sources!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) = PkgData[]
+    read_old_signatures!(::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}) =
+        (; unreadable=UnreadableLines(), imports_changed=false)
     reeval_dependent_assignments!(revision_errors::AbstractVector{Tuple{PkgData,String}},
             ::AbstractVector{<:Tuple{PkgData,String,Int,Any,ModuleExprsInfos,Bool}}, ::AbstractSet{<:Type},
             ::UInt, ::UInt, ::UInt, ::AbstractVector; pass::Union{Nothing,RevisionPass}=nothing,
@@ -3375,9 +3530,8 @@ function _revise(; throw::Bool=false)
             end
         end
 
-        # Read the old signatures that the edited globals fix, before those globals change.
-        unreadable = __bpart__[] && !isempty(parsed) ?
-            extract_dependent_sigs!(load_dependent_sources!(parsed), parsed) : UnreadableLines()
+        (; unreadable, imports_changed) = __bpart__[] && !isempty(parsed) ? read_old_signatures!(parsed) :
+            (; unreadable=UnreadableLines(), imports_changed=false)
 
         # Apply the deletions
         retractions = Retraction[]
@@ -3437,7 +3591,7 @@ function _revise(; throw::Bool=false)
         end
 
         # Do the evaluation
-        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, unreadable)
+        pass = RevisionPass(; revision_errors, reeval_list, handled_types, world, predictions, throw, unreadable, imports_changed)
         for ((pkgdata, file), i, mod_exs_infos_new) in zip(finished, finished_idx, mod_exs_infos)
             push!(pass.worklist, RevisionEntry(pkgdata, file, i, mod_exs_infos_new, false))
         end
