@@ -2496,7 +2496,7 @@ end
                 dependent_signatures() = (
                     only(methods(RedefOverlay.direct)).sig,
                     only(methods(RedefOverlay.nested)).sig,
-                    Tuple{typeof(RedefOverlay.overlay_only), RedefOverlay.Costs},
+                    Tuple{typeof(RedefOverlay.overlay_only), @invokelatest(RedefOverlay.Costs)},
                 )
                 unrelated_signature = only(methods(RedefOverlay.unrelated)).sig
                 unrelated_overlay = only(overlay_matches(unrelated_signature)).method
