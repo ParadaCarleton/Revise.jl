@@ -6718,6 +6718,113 @@ end
         end
     end
 
+    do_test("Struct field through an alias of a named tuple") && Revise.__bpart__[] &&
+            @testset "Struct field through an alias of a named tuple" begin
+        testdir = newtestdir()
+        srcdir = mkpath(joinpath(testdir, "TupleAlias", "src"))
+        write(joinpath(srcdir, "TupleAlias.jl"), "module TupleAlias\ninclude(\"parameters.jl\")\ninclude(\"points.jl\")\nend\n")
+        original = "struct Parameters{T}\n    cost::T\nend\nstart() = Parameters(1.0)\n"
+        changed = "struct Parameters{T}\n    cost::T\n    rent::T\nend\nstart() = Parameters(1.0, 2.0)\n"
+        write(joinpath(srcdir, "parameters.jl"), original)
+        write(joinpath(srcdir, "points.jl"), """
+            const Reading{T} = @NamedTuple{parameters::Parameters{T}, weight::T}
+            struct ReadPoints{P<:Real}
+                points::Vector{P}
+                readings::Matrix{Reading{Float64}}
+                ReadPoints(points::AbstractVector{P}) where {P<:Real} = new{P}(points, fill((; parameters=start(), weight=1.0), 1, 1))
+            end
+            struct Fit
+                points::ReadPoints{Float64}
+            end
+            fit() = Fit(ReadPoints([1.0]))
+
+            struct Race{T<:Real}
+                parameters::Parameters{T}
+            end
+            const Slopes = @NamedTuple{race::Race{Float64}, stayed::BitVector}
+            struct Roots{T<:Real}
+                center::T
+                slopes::Union{Nothing,Slopes}
+            end
+            roots() = Roots(1.0, (; race=Race(start()), stayed=trues(2)))
+            """)
+        sleep(mtimedelay)
+        @eval using TupleAlias
+        @latestworld
+        @test fieldnames(typeof(TupleAlias.fit().points.readings[1].parameters)) == (:cost,)
+        for (source, fields) in ((changed, (:cost, :rent)), (original, (:cost,)), (changed, (:cost, :rent)))
+            sleep(mtimedelay)
+            write(joinpath(srcdir, "parameters.jl"), source)
+            @yry()
+            @test isempty(Revise.queue_errors)
+            @test fieldnames(typeof(TupleAlias.fit().points.readings[1].parameters)) == fields
+            @test fieldnames(typeof(TupleAlias.roots().slopes.race.parameters)) == fields
+        end
+
+        rm_precompile("TupleAlias")
+        pop!(LOAD_PATH)
+    end
+
+    do_test("Dependent package outside its cache") && Revise.__bpart__[] && @testset "Dependent package outside its cache" begin
+        testdir = newtestdir()
+        write_source(name::AbstractString, body::AbstractString) =
+            write(joinpath(mkpath(joinpath(testdir, name, "src")), "$name.jl"), "module $name\n$body\nend\n")
+        origin(field, width, answer) = "struct Layout\n    x::$field\nend\nconst Width = $width\nanswer() = $answer"
+        write_source("AliasOrigin", origin(Int, Int, 1))
+        for user in ("AliasUser", "EditedUser")
+            write_source(user, "using AliasOrigin\naccepts(::AliasOrigin.Width) = :width\naccepts(::AliasOrigin.Layout) = :layout")
+        end
+        sleep(mtimedelay)
+        @eval using AliasUser, AliasOrigin
+        @latestworld
+        """
+        Record a source path for `user` that its cache does not hold, and return its `PkgData`.
+        Julia finds a cached source by its path, which depends on `DEPOT_PATH`.
+        """
+        function lose_cached_source!(user::Module)
+            pkgdata = Revise.pkgdatas[Base.PkgId(user)]
+            recorded = only(pkgdata.fileinfos)
+            pkgdata.fileinfos[1] = Revise.FileInfo(recorded.mod_exs_infos, recorded.cachefile, "/another/depot/$user.jl"; recorded.cachesrcid)
+            return pkgdata
+        end
+        lose_cached_source!(AliasUser)
+        for (field, width, answer) in ((Int, Float64, 2), (Float64, Float64, 3))
+            sleep(mtimedelay)
+            write_source("AliasOrigin", origin(field, width, answer))
+            @yry()
+            @test isempty(Revise.queue_errors) && isempty(Revise.rewritten_caches)
+            @test AliasOrigin.answer() == answer
+            @test AliasUser.accepts(1.0) === :width
+            @test_throws MethodError AliasUser.accepts(1)
+            @test AliasUser.accepts(AliasOrigin.Layout(1)) === :layout
+        end
+
+        # Another edit changed the file too, so nothing holds the source that the session loaded. The other edits still apply.
+        @eval using EditedUser
+        @latestworld
+        pkgdata = lose_cached_source!(EditedUser)
+        signatures() = Set(method.sig for method in methods(EditedUser.accepts))
+        loaded = signatures()
+        sleep(mtimedelay)
+        both = [joinpath(testdir, name, "src", "$name.jl") for name in ("AliasOrigin", "EditedUser")]
+        write_source("EditedUser", "using AliasOrigin\naccepts(::AliasOrigin.Width) = :edited")
+        write_source("AliasOrigin", origin(Float64, Int, 4))
+        @test_logs (:warn, r"source it held for one or more edited files is gone") match_mode=:any yry(; files=both)
+        @latestworld
+        @test AliasOrigin.answer() == 4
+        @test AliasUser.accepts(1) === :width
+        @test signatures() == loaded
+        err, _ = Revise.queue_errors[(pkgdata, only(Revise.srcfiles(pkgdata)))]
+        @test err isa Revise.StaleCacheError
+
+        delete!(Revise.rewritten_caches, Base.PkgId(EditedUser))
+        empty!(Revise.queue_errors)
+        rm_precompile("EditedUser")
+        rm_precompile("AliasUser")
+        rm_precompile("AliasOrigin")
+        pop!(LOAD_PATH)
+    end
+
     do_test("Rewritten precompile cache") && @testset "Rewritten precompile cache" begin
         testdir = newtestdir()
         for name in ("RewrittenCache", "SweptEdit")

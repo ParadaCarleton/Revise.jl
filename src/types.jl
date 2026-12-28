@@ -489,7 +489,7 @@ end
 
 function Base.showerror(io::IO, err::StaleCacheError)
     print(io, """
-        $(err.file) cannot be revised: the precompile cache of $(err.id.name) was rebuilt by another process, and the source this session loaded for this file is no longer recorded anywhere, so there is nothing to compare the current source against.
+        $(err.file) cannot be revised: the precompile cache of $(err.id.name) was rebuilt by another process, or `DEPOT_PATH` no longer leads to it, and the source this session loaded for this file is no longer recorded anywhere, so there is nothing to compare the current source against.
         The definitions in this file remain as they were when the session loaded them. Restart Julia to pick up their current state.""")
 end
 

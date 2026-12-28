@@ -139,8 +139,35 @@ end
     # the content hash the cache header records is always a `UInt64` — so it is truncated
     # rather than passed through, which only has to identify the snapshot.
     cache_src_id(inc) = hash(inc.fsize, inc.hash % UInt)
+    text_src_id(source::String) = hash(sizeof(source), Base._crc32c(source) % UInt)
+    identifies_text(fi::FileInfo) = fi.cachesrcid !== nothing
 else
     cache_src_id(inc) = hash(inc.mtime)
+    text_src_id(::String) = nothing
+    identifies_text(::FileInfo) = false    # an mtime does not identify a text
+end
+
+"""
+    Revise.loaded_source(pkgdata, file, fi)
+
+Return the source text of `file` that this session loaded, or `nothing` if it is gone.
+Julia finds the text in the precompile cache by a path that depends on `DEPOT_PATH`.
+If the cache does not give it back, read the file on disk, provided that it still holds that text.
+Only Julia 1.11 and later record what identifies a text.
+"""
+function loaded_source(pkgdata::PkgData, file::AbstractString, fi::FileInfo)::Union{Nothing,String}
+    if cached_source_is_current(pkgdata, fi)
+        try
+            return read_from_cache(pkgdata, file, fi)
+        catch err
+            # Without the identity of the text, the caller must decide what the file on disk is worth.
+            (err isa InterruptException || !identifies_text(fi)) && rethrow()
+        end
+    end
+    path = joinpath(basedir(pkgdata), file)
+    identifies_text(fi) && isfile(path) || return nothing
+    source = read(path, String)
+    return text_src_id(source) == fi.cachesrcid ? source : nothing
 end
 
 function maybe_parse_from_cache!(pkgdata::PkgData, file::AbstractString)
@@ -202,7 +229,7 @@ end
 function note_rewritten_cache(id::PkgId)
     isnew = @lock revise_lock (id ∈ rewritten_caches ? false : (push!(rewritten_caches, id); true))
     isnew || return nothing
-    @warn """The precompile cache of $(id.name) was rebuilt by another process after this session loaded it, and the source it held for one or more edited files is gone.
+    @warn """The precompile cache of $(id.name) was rebuilt by another process after this session loaded it, or `DEPOT_PATH` no longer leads to it, and the source it held for one or more edited files is gone.
         Revise compares an edit against the source the session loaded, so for those files there is nothing to compare against and no revision is attempted; each one is reported separately.
         Other files of $(id.name), and every other package, continue to revise normally. Your prompt color will be yellow for the rest of this session; restart Julia to pick up the current state of the affected files."""
     return nothing
@@ -211,12 +238,12 @@ end
 function maybe_parse_from_cache!(pkgdata::PkgData, file::AbstractString, fi::FileInfo)
     if is_not_populated(fi)
         if !isempty(fi.cachefile)
-            id = PkgId(pkgdata)
-            if !cached_source_is_current(pkgdata, fi)
+            source = loaded_source(pkgdata, file, fi)
+            if source === nothing
+                id = PkgId(pkgdata)
                 note_rewritten_cache(id)
                 throw(StaleCacheError(id, joinpath(basedir(pkgdata), file)))
             end
-            source = read_from_cache(pkgdata, file, fi)
             source_path = joinpath(basedir(pkgdata), file)
             cached_source_path = get(cache_file_key, source_path, source_path)
             including_module = first(keys(fi.mod_exs_infos))
