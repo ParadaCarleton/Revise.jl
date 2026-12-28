@@ -847,19 +847,16 @@ function _methods_by_execution!(
 end
 
 function add_signature!(exinfo::ExInfo, mt_sig::MethodInfoKey, ln::LineNumberNode)
-    locdefs = CodeTracking.invoked_get!(Vector{Tuple{LineNumberNode,Expr}}, CodeTracking.method_info, mt_sig)
-    if ismissing(locdefs)
-        # An earlier lookup of this method failed (`get_def`), and now its definition is back.
-        locdefs = Tuple{LineNumberNode,Expr}[]
-        CodeTracking.invoked_setindex!(CodeTracking.method_info, locdefs, mt_sig)
-    end
     newdef = unwrap(exinfo.exprstack[end])
-    if newdef !== nothing
-        if !any(locdef->locdef[1] == ln && isequal(RelocatableExpr(locdef[2]), RelocatableExpr(newdef)), locdefs)
-            push!(locdefs, (fixpath(ln), newdef))
-        end
-        push!(exinfo.allsigs, SigInfo(mt_sig))
+    newdef === nothing && return exinfo
+    locdefs = Base.invokelatest(get, CodeTracking.method_info, mt_sig, missing)
+    if ismissing(locdefs)
+        # New to CodeTracking, or an earlier lookup of this method failed (`record_failed_lookup!`).
+        CodeTracking.invoked_setindex!(CodeTracking.method_info, Tuple{LineNumberNode,Expr}[(fixpath(ln), newdef)], mt_sig)
+    elseif !any(locdef->locdef[1] == ln && isequal(RelocatableExpr(locdef[2]), RelocatableExpr(newdef)), locdefs)
+        push!(locdefs, (fixpath(ln), newdef))
     end
+    push!(exinfo.allsigs, SigInfo(mt_sig))
     return exinfo
 end
 
