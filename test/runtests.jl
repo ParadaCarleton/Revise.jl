@@ -4974,6 +4974,177 @@ end
         end
     end
 
+    if Revise.__bpart__[] && do_test("constants follow the members of an enum")
+        @testset "constants follow the members of an enum" begin
+            test_directory = newtestdir()
+            try
+                package_directory = joinpath(test_directory, "EnumTable", "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "EnumTable.jl")
+                source_code(members::String) = """
+                    module EnumTable
+                    @enum Rank::Int8 $members
+                    const RANKS = Dict(string(rank) => rank for rank in instances(Rank))
+                    const LEVELS = length(instances(Rank))
+                    end
+                    """
+                function test_table(house::Int, levels::Int)
+                    @test isempty(Revise.queue_errors)
+                    @test Int(@invokelatest getglobal(EnumTable, :HOUSE)) == house
+                    @test Int((@invokelatest getglobal(EnumTable, :RANKS))["HOUSE"]) == house
+                    @test (@invokelatest getglobal(EnumTable, :LEVELS)) == levels
+                end
+                write(source_file, source_code("CLERK = 1 HOUSE = 2"))
+                sleep(mtimedelay)
+                @eval using EnumTable
+                sleep(mtimedelay)
+                test_table(2, 2)
+                # Julia keeps the type `Rank` when only its members change.
+                rank = EnumTable.Rank
+                for (members, house) in (("CLERK = 1 CABINET = 2 HOUSE = 3", 3), ("CLERK = 1 HOUSE = 2 CABINET = 3", 2))
+                    write(source_file, source_code(members))
+                    @yry()
+                    @test rank === @invokelatest getglobal(EnumTable, :Rank)
+                    test_table(house, 3)
+                end
+            finally
+                rm_precompile("EnumTable")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
+    if Revise.__bpart__[] && do_test("constants follow the functions they call")
+        @testset "constants follow the functions they call" begin
+            call_paths = OrderedSet{Vector{Symbol}}()
+            @test Revise.add_call_paths!(call_paths, :(helper.(1:2)))
+            @test [:helper] in call_paths
+            test_directory = newtestdir()
+            try
+                name = "CalledFunctions"
+                package_directory = joinpath(test_directory, name, "src")
+                mkpath(package_directory)
+                source_file = joinpath(package_directory, "$name.jl")
+                source_code = """
+                    module CalledFunctions
+                    const SCALE = 2
+                    helper(n) = n
+                    scaled(n::Int) = SCALE * n
+                    table(n::Int) = [helper(i) for i in 1:n]
+                    keyed(; n::Int) = sum(table(n))
+                    registry() = Int[]
+                    pinned(argument) = Ref(string(argument))
+                    pinned(argument::Int) = Ref("specific")
+                    struct Grid; points::Int; end
+                    Grid(rows::Int, columns::Int) = Grid(helper(rows * columns))
+                    struct Rule; order::Int; end
+                    (rule::Rule)(n::Int) = helper(rule.order + n)
+                    const RULE = Rule(1)
+                    const DIRECT = helper(1)
+                    const TABLE = table(3)
+                    const TOTAL = sum(TABLE)
+                    const KEYED = keyed(; n=2)
+                    const GRID = Grid(2, 3)
+                    const APPLIED = RULE(1)
+                    const MAPPED_RULE = map(RULE, (1, 2))
+                    const PASSED = map(helper, (1, 2))
+                    const APPLY = (map,)
+                    const INDEXED = APPLY[1](helper, (1, 2))
+                    const BROADCAST = helper.([1, 2])
+                    const LAZY = OncePerProcess{Int}(() -> helper(4))
+                    const NESTED = let n = 5; scaled(n) end
+                    const LATER = n -> helper(n)
+                    const REGISTRY = registry()
+                    const CALLBACKS = [helper]
+                    const PINNED = invoke(pinned, Tuple{Any}, 1)
+                    current_setting = helper(1)
+                    end
+                    """
+                consumer_directory = joinpath(test_directory, "CalledFunctionsConsumer", "src")
+                mkpath(consumer_directory)
+                write(joinpath(consumer_directory, "CalledFunctionsConsumer.jl"), """
+                    module CalledFunctionsConsumer
+                    using CalledFunctions: table
+                    const TABLE = table(3)
+                    end
+                    """)
+                write(source_file, source_code)
+                sleep(mtimedelay)
+                @eval using CalledFunctions
+                @eval using CalledFunctionsConsumer
+                sleep(mtimedelay)
+                binding(constant::Symbol) = @invokelatest getglobal(CalledFunctions, constant)
+                initial_world = Base.get_world_counter()
+                code_checks = Dict{Revise.CallWorlds,Bool}()
+                @test !Revise.runs_changed_code(binding(:helper), initial_world, initial_world, code_checks)
+                @test isempty(code_checks)
+                function test_constants(helper::Function, scale::Integer)
+                    @test isempty(Revise.queue_errors)
+                    @test binding(:DIRECT) == helper(1)
+                    @test binding(:TABLE) == helper.(1:3)
+                    @test Base.invokelatest(() -> CalledFunctionsConsumer.TABLE) == helper.(1:3)
+                    @test binding(:TOTAL) == sum(helper, 1:3)
+                    @test binding(:KEYED) == sum(helper, 1:2)
+                    @test binding(:GRID).points == helper(6)
+                    @test binding(:APPLIED) == helper(2)
+                    @test binding(:MAPPED_RULE) == (helper(2), helper(3))
+                    @test binding(:PASSED) == map(helper, (1, 2))
+                    @test binding(:INDEXED) == map(helper, (1, 2))
+                    @test binding(:BROADCAST) == helper.([1, 2])
+                    @test @invokelatest(binding(:LAZY)()) == helper(4)
+                    @test binding(:NESTED) == 5scale
+                    @test @invokelatest(binding(:LATER)(7)) == helper(7)
+                end
+                test_constants(identity, 2)
+                # An edit leaves the constants alone that run none of the edited code.
+                push!(binding(:REGISTRY), 1)
+                push!(binding(:CALLBACKS), binding(:helper))
+                Core.eval(CalledFunctions, :(current_setting = 42))
+                kept = (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
+                pinned = binding(:PINNED)
+                pinned[] = "session state"
+                source_code = replace(source_code, "helper(n) = n\n" => "helper(n) = 10n\n",
+                    "pinned(argument) = Ref(string(argument))\n" => """
+                        pinned(argument) = Ref(string(argument))
+                        pinned(argument::AbstractString) = Ref(argument)
+                        """)
+                write(source_file, source_code)
+                @yry()
+                test_constants(n -> 10n, 2)
+                revised_world = Base.get_world_counter()
+                for _ in 1:2
+                    @test Revise.runs_changed_code(binding(:helper), initial_world, revised_world, code_checks)
+                end
+                @test length(code_checks) == 1
+                @test kept === (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
+                @test length(binding(:CALLBACKS)) == 2
+                @test binding(:PINNED) === pinned
+                @test binding(:PINNED)[] == "session state"
+                @test binding(:current_setting) == 42
+                table = binding(:TABLE)
+                source_code = replace(source_code, "SCALE = 2" => "SCALE = 3")
+                write(source_file, source_code)
+                @yry()
+                test_constants(n -> 10n, 3)
+                @test table === binding(:TABLE)
+                # A new method takes over the calls.
+                source_code = replace(source_code, "helper(n) = 10n\n" => "helper(n) = 10n\nhelper(n::Int) = -n\n")
+                write(source_file, source_code)
+                @yry()
+                test_constants(-, 3)
+                source_code = replace(source_code, "helper(n::Int) = -n\n" => "")
+                write(source_file, source_code)
+                @yry()
+                test_constants(n -> 10n, 3)
+                @test kept === (; registry=binding(:REGISTRY), later=binding(:LATER), callbacks=binding(:CALLBACKS))
+            finally
+                rm_precompile("CalledFunctionsConsumer")
+                rm_precompile("CalledFunctions")
+                pop!(LOAD_PATH)
+            end
+        end
+    end
+
     if Revise.__bpart__[] && do_test("retry updates assignments evaluated before the retry")
         @testset "retry updates assignments evaluated before the retry" begin
             test_directory = newtestdir()
@@ -6191,18 +6362,20 @@ end
 
     do_test("Rewritten precompile cache") && @testset "Rewritten precompile cache" begin
         testdir = newtestdir()
-        dn = joinpath(testdir, "RewrittenCache", "src")
-        mkpath(dn)
-        write(joinpath(dn, "RewrittenCache.jl"), """
-            module RewrittenCache
-            include("a.jl")
-            include("b.jl")
-            include("c.jl")
+        for name in ("RewrittenCache", "SweptEdit")
+            mkpath(joinpath(testdir, name, "src"))
+            write(joinpath(testdir, name, "src", "$name.jl"), """
+                module $name
+                include("a.jl")
+                include("b.jl")
+                include("c.jl")
+                end
+                """)
+            for file in ("a", "b", "c")
+                write(joinpath(testdir, name, "src", "$file.jl"), "$(file)fun() = 1\n")
             end
-            """)
-        write(joinpath(dn, "a.jl"), "afun() = 1\n")
-        write(joinpath(dn, "b.jl"), "bfun() = 1\n")
-        write(joinpath(dn, "c.jl"), "cfun() = 1\n")
+        end
+        dn = joinpath(testdir, "RewrittenCache", "src")
         sleep(mtimedelay)
         @eval using RewrittenCache
         @latestworld
@@ -6246,8 +6419,15 @@ end
 
         # An edit that a rebuild sweeps into the cache leaves no baseline for that file:
         # no revision is attempted, and the loss is reported rather than guessed at.
-        # (A file already revised once holds its baseline in memory and is unaffected;
-        # c.jl has not been revised, so the cache is still its only baseline.)
+        # (The first revision of a package puts the baseline of each file in memory, so only a
+        # package without a revision still depends on its cache.)
+        @eval using SweptEdit
+        @latestworld
+        M = SweptEdit
+        dn = joinpath(testdir, "SweptEdit", "src")
+        id = Base.PkgId(M)
+        pkgdata = Revise.pkgdatas[id]
+        pkgdata.cacheio = nothing
         sleep(mtimedelay)
         write(joinpath(dn, "c.jl"), "cfun() = 2\n")
         sleep(mtimedelay)
@@ -6260,7 +6440,7 @@ end
         err, _ = Revise.queue_errors[(pkgdata, joinpath("src", "c.jl"))]
         @test err isa Revise.StaleCacheError
         @test occursin("cannot be revised", sprint(showerror, err))
-        # a.jl and b.jl kept their baselines, so they still revise normally
+        # The rebuilt cache holds the source of a.jl that this session loaded, so a.jl still revises.
         sleep(mtimedelay)
         write(joinpath(dn, "a.jl"), "afun() = 42\n")
         @yry()
@@ -6268,6 +6448,7 @@ end
         empty!(Revise.rewritten_caches)
         empty!(Revise.queue_errors)
         rm_precompile("RewrittenCache")
+        rm_precompile("SweptEdit")
         pop!(LOAD_PATH)
     end
 

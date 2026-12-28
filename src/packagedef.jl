@@ -2096,7 +2096,8 @@ end
 # Re-evaluation of global assignments whose source reads a global that a revision
 # changed, such as `const N = length(fieldnames(T))` after `T` gains a field, or
 # `const M = 2N` after `N` changes. The text of such an assignment is unchanged, so the
-# expression diff alone leaves its value stale. Requires `Base.delete_binding` (Julia
+# expression diff alone leaves its value stale. The same holds for `const M = f(2)` after
+# an edit to `f` or to a function that `f` calls. Requires `Base.delete_binding` (Julia
 # 1.12+) for `add_assigned_names!`, and binding partitions to redefine constants.
 @static if isdefined(Base, :delete_binding)
     struct UnboundGlobal end   # the value of a global path unbound in some world
@@ -2109,6 +2110,7 @@ end
         pkgdata::PkgData
         file::String
         reads::Vector{Vector{Symbol}}
+        call_paths::Union{Nothing,Set{Vector{Symbol}}}
         method::Bool   # a method definition, whose `reads` are those of its signature
     end
 
@@ -2158,6 +2160,41 @@ end
         return reads
     end
 
+    """
+    Add global paths of callees and their arguments.
+    Return whether the expression contains a call.
+    """
+    function add_call_paths!(paths::AbstractSet{Vector{Symbol}}, @nospecialize(ex::Any))
+        isa(ex, Expr) && ex.head !== :quote || return false
+        has_call = ex.head === :call || (isexpr(ex, :., 2) && isexpr(ex.args[2], :tuple))
+        if has_call
+            callee = ex.args[1]
+            while isexpr(callee, :curly)
+                callee = callee.args[1]
+            end
+            path = global_path(callee)
+            path === nothing || push!(paths, path)
+            arguments = ex.head === :call ? view(ex.args, 2:length(ex.args)) : ex.args[2].args
+            for argument in arguments
+                path = global_path(argument)
+                path === nothing || push!(paths, path)
+            end
+        end
+        for a in ex.args
+            has_call |= add_call_paths!(paths, a)
+        end
+        return has_call
+    end
+
+    """Return whether `ex` assigns an anonymous function directly."""
+    function assigns_function(ex::Expr)
+        ex = unwrap(ex)
+        while isa(ex, Expr) && ex.head in (:const, :global, :(=))
+            ex = ex.args[end]
+        end
+        return isexpr(ex, :->) || isexpr(ex, :function)
+    end
+
     # `[:A, :B, :c]` for `A.B.c` or `[:c]` for `c`; `nothing` for anything else.
     function global_path(@nospecialize(ex))
         isa(ex, Symbol) && return [ex]
@@ -2178,11 +2215,78 @@ end
         return value
     end
 
-    # The tracked top-level assignments of modules whose mode evaluates assignments, in load
-    # order: packages as Julia loaded them, then files and expressions in source order.
-    function global_assignments()
+    """Return whether `mod` belongs to `Base` or `Core`."""
+    in_base(mod::Module) = Base.moduleroot(mod) in (Base, Core)
+
+    const CallWorlds = @NamedTuple{receiver::Type, seen::UInt, latest::UInt}
+
+    """
+    Return whether a call of `callee` can run other code at world `latest` than at world `seen`.
+    Julia ends the validity of compiled code when a method or constant that it uses changes, so
+    this covers the functions that `callee` calls, as far as inference resolved the calls.
+    Return `false` for the functions and types of `Base` and `Core`.
+    """
+    function runs_changed_code(@nospecialize(callee::Any), seen::UInt, latest::UInt,
+            checks::AbstractDict{CallWorlds,Bool})
+        seen == latest && return false
+        described = callee isa Type ? Base.unwrap_unionall(callee) : typeof(callee)
+        described isa DataType && !in_base(parentmodule(described)) || return false
+        receiver = callee isa Type ? Type{<:callee} : described
+        return get!(checks, (; receiver, seen, latest)) do
+            calls_changed(Tuple{receiver,Vararg{Any}}, seen, latest) ||
+                calls_changed(Tuple{typeof(Core.kwcall),Any,receiver,Vararg{Any}}, seen, latest)
+        end
+    end
+
+    """Check for replaced methods or invalidated compiled calls matching `signature`."""
+    function calls_changed(@nospecialize(signature::Type), seen::UInt, latest::UInt)
+        before = methods_at(signature, seen)
+        isempty(before) && return false
+        after = methods_at(signature, latest)
+        # A method that was replaced or deleted is no longer in the table.
+        issubset(before, after) || return true
+        extended = length(after) > length(before)
+        for method in before, instance in Base.specializations(method)
+            instance = instance::Core.MethodInstance
+            compiled = false
+            if isdefined(instance, :cache)
+                code = instance.cache
+                while true
+                    if code.min_world <= seen <= code.max_world
+                        code.max_world < latest && return true
+                        compiled = true
+                    end
+                    isdefined(code, :next) || break
+                    code = code.next
+                end
+            end
+            # A new method can take over a compiled call and leave its code valid.
+            if extended && compiled
+                previous = Base._which(instance.specTypes; world=seen, raise=false)
+                previous !== nothing && previous.method === method || continue
+                target = Base._which(instance.specTypes; world=latest, raise=false)
+                (target === nothing || target.method !== method) && return true
+            end
+        end
+        return false
+    end
+
+    """Find methods outside `Base` and `Core` matching `signature` at `world`."""
+    function methods_at(@nospecialize(signature::Type), world::UInt)
+        reached = Set{Method}()
+        matches = Base._methods_by_ftype(signature, -1, world)
+        matches === nothing && return reached
+        for match in matches::Vector{Any}
+            method = (match::Core.MethodMatch).method
+            in_base(method.module) || push!(reached, method)
+        end
+        return reached
+    end
+
+    """Find top-level assignments and method signatures in package and source order."""
+    function global_assignments(packages::AbstractVector{PkgData})
         assignments = GlobalAssignment[]
-        for pkgdata in packages_in_load_order()
+        for pkgdata in packages
             defaultmode = default_revise_mode(pkgdata)
             for (file, fileinfo) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 for (mod, exs_infos) in fileinfo.mod_exs_infos
@@ -2194,8 +2298,13 @@ end
                             reads = method_reads(rex.ex, definitions)
                             method = true
                         end
-                        reads === nothing || isempty(reads) ||
-                            push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, method))
+                        (reads === nothing || isempty(reads)) && continue
+                        runs = !method && isexpr(unwrap(rex.ex), :const) && !assigns_function(rex.ex)
+                        call_paths = runs ? Set{Vector{Symbol}}() : nothing
+                        if call_paths !== nothing && !add_call_paths!(call_paths, rex.ex)
+                            call_paths = nothing
+                        end
+                        push!(assignments, GlobalAssignment(mod, exs_infos, rex, pkgdata, String(file), reads, call_paths, method))
                     end
                 end
             end
@@ -2206,6 +2315,7 @@ end
     """
     Reevaluate tracked assignments and method definitions in load order when a dependency changes.
     Compare current bindings with their values at `world`, before the revision.
+    For a function that an assignment calls or passes on, also compare the code that it runs.
     Use `evaluated_world` for new expressions evaluated during this revision.
     `redefined_world` is the world after the methods that dispatch on `handled_types` were evaluated again.
     Leave the error of a line that still waits in `pass` to the retry that evaluates it.
@@ -2217,29 +2327,37 @@ end
             fresh::AbstractSet{Tuple{Module,RelocatableExpr}}=fresh_expressions(parsed))
         pass !== nothing && pass.interrupt && return revision_errors
         survivors = IdSet{Union{Method,Type}}()   # duplicate definitions a deleted method had replaced
-        # Only a redefined type or a new assignment changes a global that other source reads.
-        isempty(handled_types) && !any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh) &&
-            return revision_errors
-        # A file Revise never parsed can hold such a read; parse those of the revised packages
-        # whose source lies in a cache file. `@require` blocks have no cached source (#678).
-        for pkgdata in unique(first.(parsed))
+        Base.get_world_counter() == world && return revision_errors
+        # Only a redefined type or an evaluated assignment changes a global that a method signature reads.
+        rebound = !isempty(handled_types) || any(((_, rex),) -> assignment_reads(rex.ex) !== nothing, fresh)
+        # A dependent package can still have unparsed initializers in its precompile cache.
+        packages = packages_in_load_order()
+        affected = Set(PkgId(pkgdata) for (pkgdata, _, _, _, _, _) in parsed)
+        for pkgdata in packages
+            id = PkgId(pkgdata)
+            id in affected || any(in(affected), pkgdata.requirements) || continue
+            push!(affected, id)
             for (file, fi) in zip(srcfiles(pkgdata), pkgdata.fileinfos)
                 is_requires_file(file) || isempty(fi.cachefile) || !is_not_populated(fi) || try_parse_from_cache!(pkgdata, file)
             end
         end
         failures = Tuple{Any,Any}[]   # `(err, bt)`; the first is thrown at the end under `rethrow_errors[]`
-        for (; mod, exs_infos, rex, pkgdata, file, reads, method) in global_assignments()
+        checks = Dict{CallWorlds,Bool}()
+        for (; mod, exs_infos, rex, pkgdata, file, reads, call_paths, method) in global_assignments(packages)
+            method && !rebound && continue
             seen = (mod, rex) in fresh ? evaluated_world : world
             latest = Base.get_world_counter()
             # A redefined type already re-evaluated the methods that dispatch on it. Those that name it
             # through an alias read the old type then, unless the alias was already recomputed.
             function changed(path::AbstractVector{Symbol})
                 before, after = global_path_value(seen, mod, path), global_path_value(latest, mod, path)
-                before === after && return false
+                before === after && return call_paths !== nothing && (before isa Function || path in call_paths) &&
+                    runs_changed_code(before, seen, latest, checks)
                 return !(method && before isa Type && before in handled_types &&
                     global_path_value(redefined_world, mod, path) === after)
             end
             any(changed, reads) || continue
+            rebound = true
             with_logger(_debug_logger) do
                 @debug "ReevalAssignment" _group="Action" time=time() deltainfo=(mod, rex)
                 try
