@@ -830,6 +830,7 @@ end
         defaultmode = default_revise_mode(pkgdata)
         for (mod, exs_infos_old) in mod_exs_infos_old
             exs_infos_new = get(mod_exs_infos_new, mod, empty_exs_infos)
+            clear_emptied_functions!(mod, exs_infos_old, exs_infos_new)
             mode = revise_mode(mod, defaultmode)
             # Retract assignments only when the mode can re-evaluate them.
             retract_assigns = mode === :eval || mode === :evalassign
@@ -861,6 +862,28 @@ end
                     end
                 end
             end
+        end
+        return nothing
+    end
+
+    """
+    Delete the binding of each function of `mod` that has no methods left and whose name an added import binds.
+    Otherwise Julia ignores the import, with a warning, and `mod` keeps calling the empty function.
+    """
+    function clear_emptied_functions!(mod::Module, old_lines::ExprsInfos, new_lines::ExprsInfos)
+        imported = Set{Symbol}()
+        for rex in keys(new_lines)
+            haskey(old_lines, rex) || add_imported_names!(imported, rex.ex)
+        end
+        for name in imported
+            @invokelatest(isdefinedglobal(mod, name)) || continue
+            f = @invokelatest(getglobal(mod, name))
+            f isa Function && parentmodule(f) === mod && nameof(f) === name || continue
+            isempty(@invokelatest(methods(f))) || continue
+            with_logger(_debug_logger) do
+                @debug "DeleteBinding" _group="Action" time=time() deltainfo=(mod, name)
+            end
+            Base.delete_binding(mod, name)
         end
         return nothing
     end
