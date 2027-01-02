@@ -1451,6 +1451,49 @@ end
         pop!(LOAD_PATH)
     end
 
+    do_test("Function moved to the module that exports it") && isdefined(Base, :delete_binding) &&
+            @testset "Function moved to the module that exports it" begin
+        # `Inner` first owns `moved`. Then the outer module owns it, and `Inner` imports it under the same name.
+        testdir = newtestdir()
+        dn = joinpath(testdir, "MovedFunction", "src")
+        mkpath(dn)
+        fn = joinpath(dn, "MovedFunction.jl")
+        source(outer, imports, method) = """
+            module MovedFunction
+            other() = :other
+            kept(::Any) = :outer
+            $outer
+            module Inner
+            using ..MovedFunction: $imports
+            $method
+            kept(::Int) = :inner
+            call_moved() = moved(1)
+            call_kept() = kept(1)
+            end
+            end
+            """
+        write(fn, source("", "MovedFunction, other", "moved(::Int) = :before"))
+        sleep(mtimedelay)
+        @eval using MovedFunction
+        @test MovedFunction.Inner.call_moved() === :before
+        sleep(mtimedelay)
+        write(fn, source("moved(::Any) = :fallback", "MovedFunction, other, moved", "MovedFunction.moved(::Int) = :after"))
+        @yry()
+        @test isempty(Revise.queue_errors)
+        @test MovedFunction.Inner.moved === MovedFunction.moved
+        @test MovedFunction.Inner.call_moved() === :after
+        @test MovedFunction.moved("") === :fallback
+
+        # A function that still has a method keeps its name, as in a fresh load.
+        sleep(mtimedelay)
+        write(fn, source("moved(::Any) = :fallback", "MovedFunction, other, moved, kept", "MovedFunction.moved(::Int) = :after"))
+        @yry()
+        @test MovedFunction.Inner.call_kept() === :inner
+
+        rm_precompile("MovedFunction")
+        pop!(LOAD_PATH)
+    end
+
     do_test("Retracted import during type deletion") && isdefined(Base, :delete_binding) &&
             @testset "Retracted import during type deletion" begin
         # Extending an explicit import list deletes and later re-binds the imported
